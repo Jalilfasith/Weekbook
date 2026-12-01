@@ -47,7 +47,22 @@ function draw() {
   const feature = node("div", "", "feature");
   const edit = node("button", "Edit update");
   edit.onclick = () => openEditor(selected);
-  feature.append(node("div", "WEEK " + current + (selected.sample ? " / SAMPLE ENTRY" : ""), "kicker"), node("h2", selected.title), edit);
+  const remove = node("button", "Delete week", "delete");
+  remove.onclick = async () => {
+    if (!confirm("Delete Week " + selected.week + " (" + selected.title + ")?")) return;
+    remove.disabled = true;
+    try {
+      await request("/api/weeks/" + selected.week, {method: "DELETE"});
+      await refresh();
+      el("status").textContent = "Week " + selected.week + " deleted.";
+    } catch (error) {
+      el("status").textContent = error.message;
+      remove.disabled = false;
+    }
+  };
+  const actions = node("div", "", "actions");
+  actions.append(edit, remove);
+  feature.append(node("div", "WEEK " + current + (selected.sample ? " / SAMPLE ENTRY" : ""), "kicker"), node("h2", selected.title), actions);
   const cards = node("div", "", "lists");
   cards.append(list("Studied topics", selected.topics), list("Practicals done", selected.labs));
   detail.append(feature, cards);
@@ -92,3 +107,27 @@ el("entry").onsubmit = async event => {
 refresh().then(() => { el("add").disabled = false; }).catch(error => {
   el("status").textContent = "Could not load journal. " + error.message + ". Refresh after restoring the API.";
 });
+
+el("import").onclick = () => {
+  el("importForm").reset();
+  el("importError").textContent = "";
+  el("importDialog").showModal();
+};
+el("cancelImport").onclick = () => el("importDialog").close();
+el("importForm").onsubmit = async event => {
+  event.preventDefault();
+  const file = el("workbook").files[0];
+  if (!file || !file.name.toLowerCase().endsWith(".xlsx") || file.size > 1048576) {
+    el("importError").textContent = "Choose an .xlsx file up to 1 MiB.";
+    return;
+  }
+  el("submitImport").disabled = true;
+  try {
+    const result = await request("/api/weeks/import", {method: "POST", body: file});
+    el("search").value = "";
+    await refresh();
+    el("importDialog").close();
+    el("status").textContent = "Imported " + result.imported + " week(s).";
+  } catch (error) { el("importError").textContent = error.message; }
+  finally { el("submitImport").disabled = false; }
+};
