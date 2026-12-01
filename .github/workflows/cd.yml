@@ -1,52 +1,79 @@
-name: Deploy journal
+name: Deploy Weekbook to EC2
+
 on:
   workflow_dispatch:
-    inputs:
-      tag:
-        description: Published full 40-character commit SHA
-        required: true
+
 permissions:
   contents: read
+
+concurrency:
+  group: weekbook-deployment
+  cancel-in-progress: false
+
 jobs:
   deploy:
     if: github.ref == 'refs/heads/main'
-    runs-on: [self-hosted, linux, x64, weekbook]
+    runs-on: ubuntu-latest
     environment: lab
-    concurrency: weekbook-deployment
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      REGISTRY: ${{ vars.REGISTRY }}
-      TAG: ${{ inputs.tag }}
+    timeout-minutes: 25
     steps:
-      - name: Check release identifier
-        shell: bash
-        run: '[[ "$TAG" =~ ^[0-9a-f]{40}$ ]]'
-      - uses: actions/checkout@v4
+      - name: Check the selected revision
+        uses: actions/checkout@v5
         with:
-          ref: main
-          fetch-depth: 0
           persist-credentials: false
-      - name: Select a verified main-branch revision
-        run: |
-          git merge-base --is-ancestor "$TAG" HEAD
-          git checkout --detach "$TAG"
-      - uses: google-github-actions/auth@v3
-        id: auth
-        with:
-          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
-          service_account: ${{ vars.DEPLOY_SA }}
-          token_format: access_token
-      - name: Pull release and restart services
+
+      - name: Test the Weekbook API
+        run: python3 -m unittest discover -s api -v
+
+      - name: Update Weekbook on EC2 over SSH
         shell: bash
         env:
-          TOKEN: ${{ steps.auth.outputs.access_token }}
+          EC2_HOST: ${{ vars.EC2_HOST }}
+          EC2_USER: ${{ vars.EC2_USER }}
+          EC2_APP_DIR: ${{ vars.EC2_APP_DIR }}
+          EC2_HOST_PUBLIC_KEY: ${{ vars.EC2_HOST_PUBLIC_KEY }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
         run: |
-          export DOCKER_CONFIG="$(mktemp -d)"
-          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
-          printf '%s' "$TOKEN" | docker login -u oauth2accesstoken --password-stdin "https://${REGISTRY%%/*}"
-          docker compose pull
-          docker compose up -d --no-build --wait
-          curl -fsS http://localhost:8181/api/health
-          curl -fsS http://localhost:8181/ | grep -q Weekbook
+          set -euo pipefail
+          : "${EC2_HOST:?Set EC2_HOST}" "${EC2_USER:?Set EC2_USER}" "${EC2_APP_DIR:?Set EC2_APP_DIR}"
+          : "${EC2_HOST_PUBLIC_KEY:?Set EC2_HOST_PUBLIC_KEY}" "${EC2_SSH_KEY:?Set EC2_SSH_KEY}"
+          [[ "$EC2_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          [[ "$EC2_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]
+          [[ "$EC2_APP_DIR" =~ ^/[a-zA-Z0-9_./-]+$ ]]
+
+          umask 077
+          keys=$(mktemp -d)
+          trap 'rm -rf "$keys"' EXIT
+          printf '%s\n' "$EC2_SSH_KEY" | tr -d '\r' > "$keys/deploy.pem"
+          unset EC2_SSH_KEY
+          printf 'weekbook-host %s\n' "$EC2_HOST_PUBLIC_KEY" > "$keys/known_hosts"
+
+          ssh -i "$keys/deploy.pem" -o BatchMode=yes -o IdentitiesOnly=yes \
+            -o ConnectTimeout=15 -o StrictHostKeyChecking=yes -o HostKeyAlias=weekbook-host \
+            -o UserKnownHostsFile="$keys/known_hosts" "$EC2_USER@$EC2_HOST" \
+            "bash -se -- '$EC2_APP_DIR' '$GITHUB_SHA'" <<'REMOTE'
+          set -euo pipefail
+          cd "$1"
+          sha=$2
+          test -f compose.yaml
+          test "$(git branch --show-current)" = main
+          git diff --quiet HEAD -- || { echo "Commit or review tracked edits on EC2 first."; exit 1; }
+          api=$(docker compose ps -q api)
+          test -n "$api" || { echo "No running Weekbook API found in this Compose project."; exit 1; }
+          project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$api")
+          web=$(docker compose ps -q web)
+          test -n "$web"
+          port=$(docker inspect -f '{{(index (index .NetworkSettings.Ports "8080/tcp") 0).HostPort}}' "$web")
+          export WEB_PORT="$port" COMPOSE_PROJECT_NAME="$project"
+
+          GIT_TERMINAL_PROMPT=0 git fetch origin main
+          git merge-base --is-ancestor "$sha" FETCH_HEAD
+          git merge-base --is-ancestor HEAD "$sha" || { echo "EC2 checkout cannot fast-forward to this release."; exit 1; }
+          git merge --ff-only "$sha"
+
+          docker compose config --quiet
+          docker compose up -d --build --wait --wait-timeout 120
+          docker compose ps
+          curl -fsS "http://127.0.0.1:$port/api/health"
+          curl -fsS "http://127.0.0.1:$port/" | grep -F Weekbook > /dev/null
+          REMOTE

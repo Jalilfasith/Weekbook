@@ -1,4 +1,4 @@
-name: Check and publish
+name: Weekbook CI
 on:
   pull_request:
   push:
@@ -9,7 +9,7 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Test the API
         run: python3 -m unittest discover -s api -v
       - name: Build both images and wait for health
@@ -22,47 +22,8 @@ jobs:
       - name: Collect service logs
         if: always()
         run: docker compose logs --no-color > compose.log
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: compose-logs
           path: compose.log
-      - name: Preserve the tested images on main
-        if: github.event_name == 'push'
-        run: docker save weekbook/web:local weekbook/api:local | gzip > images.tar.gz
-      - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push'
-        with:
-          name: tested-images
-          path: images.tar.gz
-          retention-days: 1
-  publish:
-    if: github.event_name == 'push'
-    needs: check
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      REGISTRY: ${{ vars.REGISTRY }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: tested-images
-      - run: docker load -i images.tar.gz
-      - uses: google-github-actions/auth@v3
-        id: auth
-        with:
-          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
-          service_account: ${{ vars.PUBLISH_SA }}
-          token_format: access_token
-      - name: Log in and publish both tested images
-        env:
-          TOKEN: ${{ steps.auth.outputs.access_token }}
-        run: |
-          printf '%s' "$TOKEN" | docker login -u oauth2accesstoken --password-stdin "https://${REGISTRY%%/*}"
-          for service in api web; do
-            docker tag "weekbook/$service:local" "$REGISTRY/$service:$GITHUB_SHA"
-            docker push "$REGISTRY/$service:$GITHUB_SHA"
-          done
