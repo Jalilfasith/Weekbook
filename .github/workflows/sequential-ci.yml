@@ -1,0 +1,65 @@
+name: Sequential CI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+
+  code-quality:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check Python code
+        run: pipx run ruff check --select E9,F63,F7,F82 api/
+
+  unit-test:
+    needs: code-quality
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Install dependencies
+        run: python -m pip install -r api/requirements.txt
+
+      - name: Run unit tests
+        run: python -m unittest discover -s api -v
+
+  security-scan:
+    needs: unit-test
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Scan security issues
+        run: pipx run bandit -r api/ -ll
+
+  docker-validation:
+    needs: security-scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Validate Compose file
+        run: docker compose config -q
+
+  docker-build:
+    needs: docker-validation
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build Docker images
+        run: docker compose build
