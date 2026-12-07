@@ -1,0 +1,59 @@
+
+name: AWS ECR Self Hosted Integration
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-push:
+    runs-on: self-hosted
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Verify runner machine
+        run: |
+          hostname
+          whoami
+          docker --version
+          aws --version
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Verify AWS connection
+        run: aws sts get-caller-identity
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push API image
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+          TAG: api-selfhosted-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          docker build -t "$REGISTRY/$REPOSITORY:$TAG" ./api
+          docker push "$REGISTRY/$REPOSITORY:$TAG"
+
+      - name: Build and push Web image
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+          TAG: web-selfhosted-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          docker build -t "$REGISTRY/$REPOSITORY:$TAG" ./web
+          docker push "$REGISTRY/$REPOSITORY:$TAG"
+
+      - name: Verify running containers
+        run: docker ps
