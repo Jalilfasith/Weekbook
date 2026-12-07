@@ -1,4 +1,5 @@
-name: AWS Connection Test
+
+name: AWS ECR Integration
 
 on:
   workflow_dispatch:
@@ -7,10 +8,13 @@ permissions:
   contents: read
 
 jobs:
-  aws-connection:
+  build-and-push:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v6
         with:
@@ -20,3 +24,23 @@ jobs:
 
       - name: Verify AWS connection
         run: aws sts get-caller-identity
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build Docker image
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+          IMAGE_TAG: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          docker build -t $REGISTRY/$REPOSITORY:$IMAGE_TAG ./api
+
+      - name: Push Docker image to ECR
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+          IMAGE_TAG: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          docker push $REGISTRY/$REPOSITORY:$IMAGE_TAG
