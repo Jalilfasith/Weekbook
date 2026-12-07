@@ -1,133 +1,773 @@
 "use strict";
-const el = id => document.getElementById(id);
-const lines = text => text.split("\n").filter(Boolean);
-const node = (tag, text, className) => {
-  const item = document.createElement(tag);
-  item.textContent = text;
-  if (className) item.className = className;
-  return item;
+const $ = (id) => document.getElementById(id);
+const n = (tag, text = "", cls = "") => {
+  const e = document.createElement(tag);
+  e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
 };
-let weeks = [], current, editing;
-async function request(path, options) {
-  const response = await fetch(path, options);
-  if (!response.ok) {
-    const error = await response.json().catch(() => ({}));
-    throw new Error(error.error || "API returned HTTP " + response.status);
-  }
-  return response.json();
+const lines = (s) => (s || "").split("\n").filter(Boolean);
+let session = { user: null, csrf: "" },
+  weeks = [],
+  settings = {},
+  interns = [],
+  currentIntern = null,
+  view = "interns",
+  selectedWeek = null,
+  renderVersion = 0;
+const isOwner = () =>
+  Boolean(
+    session.user &&
+    currentIntern &&
+    session.user.journal_id === currentIntern.id,
+  );
+const weekPath = (suffix = "") =>
+  "/interns/" + currentIntern.id + "/weeks" + suffix;
+function toast(message) {
+  $("toast").textContent = message;
+  $("toast").classList.add("show");
+  setTimeout(() => $("toast").classList.remove("show"), 6000);
 }
-function list(title, text) {
-  const section = node("section", "");
-  const items = node("ul", "");
-  lines(text).forEach(line => items.append(node("li", line)));
-  section.append(node("h3", title), items);
-  if (!items.children.length) section.append(node("small", "No entries yet."));
-  return section;
+async function api(path, method = "GET", data) {
+  const headers = {};
+  if (method !== "GET") headers["X-CSRF-Token"] = session.csrf;
+  let body;
+  if (data instanceof File) body = data;
+  else if (data !== undefined) {
+    headers["Content-Type"] = "application/json";
+    body = JSON.stringify(data);
+  }
+  const r = await fetch("/api" + path, { method, headers, body });
+  if (!r.ok) {
+    const e = await r.json();
+    throw new Error(e.error || "Request failed.");
+  }
+  return r.json();
 }
-function draw() {
-  el("count").textContent = weeks.length;
-  for (const key of ["topics", "labs"]) {
-    el(key + "Count").textContent = weeks.reduce((sum, w) => sum + lines(w[key]).length, 0);
+function button(text, action, cls = "") {
+  const b = n("button", text, cls);
+  b.type = "button";
+  b.onclick = () =>
+    Promise.resolve()
+      .then(action)
+      .catch((e) => toast(e.message));
+  return b;
+}
+function heading(title, description) {
+  const box = n("div", "", "page-heading");
+  box.append(
+    n(
+      "p",
+      "WEEKBOOK / " + (session.user ? "INTERN WORKSPACE" : "MENTOR VIEW"),
+      "eyebrow",
+    ),
+    n("h1", title),
+    n("p", description),
+  );
+  $("main").append(box);
+}
+function card(title) {
+  const c = n("section", "", "card");
+  if (title) c.append(n("h2", title));
+  return c;
+}
+function nav() {
+  const items = [["interns", "Interns"]];
+  if (session.user)
+    items.push(
+      ["my", "My Weekbook"],
+      ["profile", "My Profile"],
+      ["exchange", "Import and Export"],
+    );
+  else items.push(["login", "Intern Login"]);
+  items.push(["feedback", "Feedback"]);
+  $("nav").replaceChildren();
+  for (const [key, label] of items) {
+    const a = n("a", label);
+    a.href = "#" + key;
+    a.setAttribute("aria-current", String(view === key));
+    $("nav").append(a);
   }
-  const query = el("search").value.trim().toLowerCase();
-  const visible = weeks.filter(w => ["Week " + w.week, w.title, w.topics, w.labs].join(" ").toLowerCase().includes(query));
-  const selected = visible.find(w => w.week === current) || visible[0];
-  current = selected?.week;
-  el("archive").replaceChildren();
-  for (const w of visible) {
-    const b = node("button", "", "week");
-    b.append(node("small", "WEEK " + w.week), node("span", w.title));
-    b.setAttribute("aria-current", String(current === w.week));
-    b.onclick = () => { current = w.week; draw(); };
-    el("archive").append(b);
+  if (session.user)
+    $("nav").append(
+      button("Logout", async () => {
+        session = await api("/logout", "POST");
+        weeks = [];
+        currentIntern = null;
+        $("modal").close();
+        location.hash = "interns";
+        await render();
+        toast("You have been signed out.");
+      }),
+    );
+  $("identity").textContent = session.user
+    ? session.user.full_name + " · Intern"
+    : "Mentor view";
+  const quick = $("quick-login");
+  quick.textContent = session.user ? "My Weekbook" : "Intern Login";
+  quick.href = session.user ? "#my" : "#login";
+}
+function metrics(items) {
+  const row = n("div", "", "metrics");
+  for (const [label, value] of items) {
+    const c = n("div");
+    c.append(n("strong", String(value)), n("span", label));
+    row.append(c);
   }
-  const detail = el("detail");
-  detail.replaceChildren();
-  if (!selected) { detail.textContent = "No matching weeks."; return; }
-  const feature = node("div", "", "feature");
-  const edit = node("button", "Edit update");
-  edit.onclick = () => openEditor(selected);
-  const remove = node("button", "Delete week", "delete");
-  remove.onclick = async () => {
-    if (!confirm("Delete Week " + selected.week + " (" + selected.title + ")?")) return;
-    remove.disabled = true;
-    try {
-      await request("/api/weeks/" + selected.week, {method: "DELETE"});
-      await refresh();
-      el("status").textContent = "Week " + selected.week + " deleted.";
-    } catch (error) {
-      el("status").textContent = error.message;
-      remove.disabled = false;
+  $("main").append(row);
+}
+function textSection(label, text, parent) {
+  const s = n("section");
+  s.append(n("h3", label));
+  if (!text) s.append(n("p", "No entries yet.", "muted"));
+  else {
+    const ul = n("ul");
+    for (const line of lines(text)) ul.append(n("li", line));
+    s.append(ul);
+  }
+  parent.append(s);
+}
+function linkSection(label, text, parent) {
+  if (!text) return;
+  const s = n("section");
+  s.append(n("h3", label));
+  for (const url of lines(text)) {
+    if (!url.startsWith("https://")) continue;
+    const a = n("a", url);
+    a.href = url;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    s.append(a, n("br"));
+  }
+  parent.append(s);
+}
+function weekCard(w, manage = false) {
+  const endpoint = weekPath("/" + w.week);
+  const c = n("article");
+  const feature = n("div", "", "feature");
+  feature.append(
+    n(
+      "div",
+      "WEEK " +
+        w.week +
+        (w.sample ? " / SAMPLE ENTRY" : "") +
+        (w.published ? "" : " / DRAFT"),
+      "kicker",
+    ),
+    n("h2", w.title),
+  );
+  feature.append(n("p", w.status));
+  if (manage) {
+    const actions = n("div", "", "actions");
+    actions.append(
+      button("Edit update", () => editWeek(w)),
+      button(
+        "Delete week",
+        () =>
+          confirmAction("Delete Week " + w.week + "?", async () => {
+            await api(endpoint, "DELETE");
+            selectedWeek = null;
+            await refresh();
+            toast("Week deleted.");
+          }),
+        "delete",
+      ),
+    );
+    feature.append(actions);
+  }
+  c.append(feature);
+  const lists = n("div", "", "lists");
+  textSection("Studied topics", w.topics, lists);
+  textSection("Practicals done", w.labs, lists);
+  if (w.theory) textSection("Theoretical knowledge", w.theory, lists);
+  if (w.tools) textSection("Tools and technologies", w.tools, lists);
+  linkSection("Repositories", w.repositories, lists);
+  linkSection("Supporting attachments", w.attachments, lists);
+  c.append(lists);
+  return c;
+}
+function archive(manage = false) {
+  const layout = n("section", "", "layout");
+  const aside = n("aside");
+  aside.append(n("h2", "Weekly archive"));
+  const search = n("input");
+  search.type = "search";
+  search.placeholder = "Search your journal";
+  search.setAttribute("aria-label", "Search weeks, topics and practicals");
+  const status = n("select");
+  status.setAttribute("aria-label", "Filter learning status");
+  ["All", "Planned", "In progress", "Completed"].forEach((v) =>
+    status.append(n("option", v)),
+  );
+  const navigation = n("nav");
+  navigation.setAttribute("aria-label", "Select week");
+  const detail = n("div");
+  detail.setAttribute("aria-live", "polite");
+  aside.append(search, status, navigation);
+  layout.append(aside, detail);
+  $("main").append(layout);
+  const draw = () => {
+    const visible = weeks.filter(
+      (w) =>
+        (manage || w.published) &&
+        JSON.stringify(w).toLowerCase().includes(search.value.toLowerCase()) &&
+        (status.value === "All" || w.status === status.value),
+    );
+    const selected = visible.find((w) => w.week === selectedWeek) || visible[0];
+    selectedWeek = selected?.week;
+    navigation.replaceChildren();
+    detail.replaceChildren();
+    for (const w of visible) {
+      const b = button(
+        "",
+        () => {
+          selectedWeek = w.week;
+          draw();
+        },
+        "week",
+      );
+      b.append(n("small", "WEEK " + w.week), n("span", w.title));
+      b.setAttribute("aria-current", String(w.week === selectedWeek));
+      navigation.append(b);
     }
+    if (selected) detail.append(weekCard(selected, manage));
+    else detail.append(n("p", "No matching weeks."));
   };
-  const actions = node("div", "", "actions");
-  actions.append(edit, remove);
-  feature.append(node("div", "WEEK " + current + (selected.sample ? " / SAMPLE ENTRY" : ""), "kicker"), node("h2", selected.title), actions);
-  const cards = node("div", "", "lists");
-  cards.append(list("Studied topics", selected.topics), list("Practicals done", selected.labs));
-  detail.append(feature, cards);
-}
-function openEditor(w) {
-  editing = Boolean(w);
-  el("entry").reset();
-  el("formtitle").textContent = editing ? "Edit week" : "Add week";
-  el("num").value = w?.week ?? (Math.max(0, ...weeks.map(item => item.week)) + 1);
-  el("num").disabled = editing;
-  for (const key of ["title", "topics", "labs"]) el(key).value = w?.[key] || "";
-  el("error").textContent = "";
-  el("editor").showModal();
-}
-async function refresh() {
-  weeks = await request("/api/weeks");
+  search.oninput = status.onchange = draw;
   draw();
 }
-el("add").disabled = true;
-el("add").onclick = () => openEditor();
-el("close").onclick = () => el("editor").close();
-el("search").oninput = draw;
-el("entry").onsubmit = async event => {
-  event.preventDefault();
-  const week = Number(el("num").value);
-  if (!editing && weeks.some(w => w.week === week)) {
-    el("error").textContent = "That week already exists. Select it and choose Edit update.";
-    return;
+function field(
+  form,
+  key,
+  label,
+  value = "",
+  type = "text",
+  required = false,
+  options = null,
+) {
+  const wrap = n("label", label);
+  let input;
+  if (options) {
+    input = n("select");
+    for (const option of options) {
+      const opt = n("option", option);
+      opt.value = option;
+      input.append(opt);
+    }
+  } else input = n(type === "textarea" ? "textarea" : "input");
+  input.name = key;
+  if (!options && type !== "textarea") input.type = type;
+  if (type === "checkbox") input.checked = !!value;
+  else input.value = value ?? "";
+  input.required = required;
+  if (type === "textarea") input.rows = 4;
+  if (type === "password") input.autocomplete = "new-password";
+  wrap.append(input);
+  form.append(wrap);
+  return input;
+}
+function formData(form) {
+  return Object.fromEntries(
+    [...form.elements]
+      .filter((e) => e.name)
+      .map((e) => [e.name, e.type === "checkbox" ? e.checked : e.value]),
+  );
+}
+function formActions(form, label, submit, cancel = false) {
+  const error = n("p", "", "error");
+  error.setAttribute("role", "alert");
+  const actions = n("div", "", "actions");
+  const save = n("button", label);
+  save.type = "submit";
+  actions.append(save);
+  if (cancel)
+    actions.append(button("Cancel", () => $("modal").close(), "secondary"));
+  form.append(error, actions);
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    save.disabled = true;
+    error.textContent = "";
+    try {
+      await submit(formData(form));
+    } catch (err) {
+      error.textContent = err.message;
+    } finally {
+      save.disabled = false;
+    }
+  };
+}
+function modal(title) {
+  const m = $("modal");
+  m.replaceChildren(n("h2", title));
+  m.firstChild.id = "modalTitle";
+  const form = n("form");
+  m.append(form);
+  m.showModal();
+  return form;
+}
+function confirmAction(title, action) {
+  const f = modal(title);
+  f.append(n("p", "This action cannot be undone."));
+  formActions(
+    f,
+    "Confirm",
+    async () => {
+      await action();
+      $("modal").close();
+    },
+    true,
+  );
+}
+function editWeek(w = {}) {
+  const endpoint = weekPath();
+  const f = modal(w.week ? "Edit week" : "Add week");
+  const num = field(
+    f,
+    "week",
+    "Week number",
+    w.week || Math.max(0, ...weeks.map((x) => x.week)) + 1,
+    "number",
+    true,
+  );
+  num.min = 1;
+  num.max = 999;
+  num.readOnly = !!w.week;
+  for (const [k, label] of [
+    ["title", "Week title"],
+    ["topics", "Learning topics (one per line)"],
+    ["labs", "Hands-on activities"],
+    ["theory", "Theoretical knowledge"],
+    ["tools", "Tools and technologies (one per line)"],
+    ["repositories", "GitHub / repository links (HTTPS, one per line)"],
+    ["attachments", "Supporting attachment links (HTTPS, one per line)"],
+  ])
+    field(
+      f,
+      k,
+      label,
+      w[k] || "",
+      k === "title" ? "text" : "textarea",
+      k === "title",
+    );
+  field(
+    f,
+    "status",
+    "Learning status",
+    w.status || "In progress",
+    "text",
+    false,
+    ["Planned", "In progress", "Completed"],
+  );
+  field(
+    f,
+    "published",
+    "Publish for mentors",
+    w.published ?? true,
+    "checkbox",
+  );
+  formActions(
+    f,
+    "Save week",
+    async (data) => {
+      if (!w.week && weeks.some((x) => x.week === Number(data.week)))
+        throw new Error("That week exists. Use Edit week.");
+      await api(endpoint + "/" + data.week, "PUT", data);
+      selectedWeek = Number(data.week);
+      $("modal").close();
+      await refresh();
+      toast("Week saved.");
+    },
+    true,
+  );
+}
+function searchBar(placeholder, callback, withStatus = false) {
+  const row = n("div", "", "filters");
+  const input = n("input");
+  input.type = "search";
+  input.placeholder = placeholder;
+  input.setAttribute("aria-label", placeholder);
+  row.append(input);
+  let select;
+  if (withStatus) {
+    select = n("select");
+    select.setAttribute("aria-label", "Filter status");
+    for (const s of ["All", "Planned", "In progress", "Completed"])
+      select.append(n("option", s));
+    row.append(select);
+    select.onchange = () => callback(input.value, select.value);
   }
-  el("save").disabled = true;
+  input.oninput = () => callback(input.value, select?.value);
+  $("main").append(row);
+}
+function drawJournal() {
+  const main = $("main");
+  const intro = n("section", "", "intro"),
+    title = n("div");
+  title.append(
+    n(
+      "div",
+      `${currentIntern.full_name.toUpperCase()} / ${(currentIntern.designation || "INTERN").toUpperCase()}`,
+      "eyebrow",
+    ),
+  );
+  const h = n(
+    "h1",
+    isOwner() ? "My learning tracker" : currentIntern.full_name + "’s Weekbook",
+  );
+  h.append(n("span", "."));
+  title.append(
+    h,
+    n(
+      "p",
+      isOwner()
+        ? settings.introduction
+        : "Published learning progress · Read-only mentor view",
+    ),
+  );
+  intro.append(title);
+  if (isOwner()) {
+    const actions = n("div", "", "actions");
+    actions.append(
+      button(
+        "Import Excel",
+        () => {
+          location.hash = "exchange";
+        },
+        "secondary",
+      ),
+      button("+ Add week", () => editWeek()),
+    );
+    intro.append(actions);
+  }
+  main.append(intro);
+  const visible = weeks;
+  metrics([
+    ["Weeks logged", visible.length],
+    [
+      "Topics studied",
+      visible.reduce((sum, w) => sum + lines(w.topics).length, 0),
+    ],
+    [
+      "Practicals done",
+      visible.reduce((sum, w) => sum + lines(w.labs).length, 0),
+    ],
+  ]);
+  archive(isOwner());
+  const c = card("Learning progress");
+  const completed = visible.filter((w) => w.status === "Completed");
+  const progress = n("progress");
+  progress.max = Math.max(visible.length, 1);
+  progress.value = completed.length;
+  progress.setAttribute("aria-label", "Completed learning weeks");
+  c.append(
+    n(
+      "p",
+      `${completed.length} of ${visible.length} weeks completed · ${completed.reduce((sum, w) => sum + lines(w.topics).length, 0)} completed topics · ${new Set(visible.flatMap((w) => lines(w.tools).map((t) => t.toLowerCase()))).size} technologies explored`,
+    ),
+    progress,
+  );
+  main.append(c);
+  const timeline = card("Weekly progress timeline");
+  for (const w of [...visible].reverse())
+    timeline.append(
+      n(
+        "p",
+        `Week ${w.week} · ${w.title} · ${w.status}${w.published ? "" : " · Draft"}`,
+      ),
+    );
+  if (!visible.length)
+    timeline.append(
+      n(
+        "p",
+        isOwner()
+          ? "Add your first week to start tracking your learning."
+          : "No published progress yet.",
+      ),
+    );
+  main.append(timeline);
+}
+async function render() {
+  const version = ++renderVersion;
+  view = location.hash.slice(1) || "interns";
+  nav();
+  const main = $("main");
+  main.replaceChildren(n("p", "Loading…", "loading"));
+  main.setAttribute("aria-busy", "true");
   try {
-    const body = Object.fromEntries(["title", "topics", "labs"].map(key => [key, el(key).value]));
-    await request("/api/weeks/" + week, { method: "PUT", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body) });
-    current = week;
-    el("search").value = "";
-    await refresh();
-    el("editor").close();
-    el("status").textContent = "Week " + week + " saved.";
-  } catch (error) { el("error").textContent = error.message; }
-  finally { el("save").disabled = false; }
-};
-refresh().then(() => { el("add").disabled = false; }).catch(error => {
-  el("status").textContent = "Could not load journal. " + error.message + ". Refresh after restoring the API.";
+    // Refresh identity so expired/revoked sessions never retain edit controls.
+    const latest = await api("/session");
+    if (version !== renderVersion) return;
+    session = latest;
+    const records = await api("/interns");
+    if (version !== renderVersion) return;
+    interns = records;
+    nav();
+    main.replaceChildren();
+    if (view === "interns") {
+      currentIntern = null;
+      weeks = [];
+      heading(
+        "Meet the interns",
+        "Choose an intern to view their published learning progress. Mentors do not need to sign in.",
+      );
+      const list = n("div", "", "intern-grid");
+      const draw = (query = "") => {
+        list.replaceChildren();
+        for (const person of interns.filter((p) =>
+          [p.full_name, p.designation, p.department]
+            .join(" ")
+            .toLowerCase()
+            .includes(query.toLowerCase()),
+        )) {
+          const c = card(person.full_name);
+          if (person.picture) {
+            const image = n("img");
+            image.src = person.picture;
+            image.alt = person.full_name;
+            image.className = "avatar";
+            image.referrerPolicy = "no-referrer";
+            c.prepend(image);
+          }
+          c.append(
+            n(
+              "p",
+              [person.designation, person.department]
+                .filter(Boolean)
+                .join(" · "),
+            ),
+            n(
+              "p",
+              `${person.weeks} published week${person.weeks === 1 ? "" : "s"}`,
+            ),
+          );
+          const link = n("a", "View progress", "button");
+          link.href = "#intern/" + person.id;
+          c.append(link);
+          list.append(c);
+        }
+        if (!list.children.length)
+          list.append(
+            n(
+              "p",
+              query
+                ? "No matching interns."
+                : "Intern Weekbooks will appear here when accounts are created.",
+            ),
+          );
+      };
+      searchBar("Search interns by name or department", draw);
+      main.append(list);
+      draw();
+    } else if (view === "my" || /^intern\/[1-9][0-9]*$/.test(view)) {
+      if (view === "my" && !session.user) {
+        heading(
+          "Intern sign-in required",
+          "Use the user ID and password provided to you.",
+        );
+        main.append(
+          button("Intern Login", () => {
+            location.hash = "login";
+          }),
+        );
+        return;
+      }
+      const jid =
+        view === "my" ? session.user.journal_id : Number(view.split("/")[1]);
+      const person = interns.find((p) => p.id === jid);
+      if (!person) {
+        heading(
+          "Weekbook unavailable",
+          "The intern may be inactive or this Weekbook no longer exists.",
+        );
+        return;
+      }
+      const loaded = await api("/interns/" + jid + "/weeks");
+      if (version !== renderVersion) return;
+      if (currentIntern?.id !== jid) selectedWeek = null;
+      currentIntern = person;
+      weeks = loaded;
+      drawJournal();
+    } else if (view === "login") {
+      if (session.user) {
+        heading("You are signed in", session.user.full_name);
+        main.append(
+          button("Open my Weekbook", () => {
+            location.hash = "my";
+          }),
+        );
+        return;
+      }
+      heading(
+        "Intern login",
+        "Sign in with your assigned user ID and password. Mentors can browse without signing in.",
+      );
+      const f = n("form", "", "card narrow");
+      field(f, "user_id", "User ID", "", "text", true).autocomplete =
+        "username";
+      field(f, "password", "Password", "", "password", true).autocomplete =
+        "current-password";
+      formActions(f, "Sign in", async (data) => {
+        session = await api("/login", "POST", data);
+        currentIntern = null;
+        selectedWeek = null;
+        location.hash = "my";
+        toast("Signed in to your Weekbook.");
+      });
+      main.append(f);
+    } else if (view === "profile") {
+      if (!session.user) {
+        heading(
+          "Intern sign-in required",
+          "Sign in to view your private profile.",
+        );
+        main.append(
+          button("Intern Login", () => {
+            location.hash = "login";
+          }),
+        );
+        return;
+      }
+      heading(
+        "My profile",
+        "Your email address and contact number are not shown to mentors or other interns.",
+      );
+      const p = session.user;
+      const c = card(p.full_name);
+      for (const [key, label] of [
+        ["user_id", "User ID"],
+        ["designation", "Designation"],
+        ["department", "Department"],
+        ["email", "Email address"],
+        ["contact", "Contact number"],
+      ])
+        c.append(n("p", label + ": " + (p[key] || "—")));
+      c.append(
+        n(
+          "p",
+          "Contact the person who issued your account to request profile or password changes.",
+        ),
+      );
+      main.append(c);
+    } else if (view === "exchange") {
+      if (!session.user) {
+        heading(
+          "Intern sign-in required",
+          "Only interns can import or export their own Weekbook.",
+        );
+        main.append(
+          button("Intern Login", () => {
+            location.hash = "login";
+          }),
+        );
+        return;
+      }
+      heading(
+        "Import and export",
+        "Excel changes apply only to your own Weekbook. Other interns’ records are never changed.",
+      );
+      const endpoint = "/interns/" + session.user.journal_id + "/weeks";
+      const c = card("Excel workbooks");
+      const template = n("a", "Download Excel template");
+      template.href = "/weekbook-template.xlsx";
+      template.download = "";
+      c.append(
+        template,
+        n(
+          "p",
+          "Matching week numbers update your existing entries. Original four-column workbooks preserve extended fields. New imported weeks are published unless the Published column is 0.",
+        ),
+      );
+      const f = n("form");
+      const file = field(
+        f,
+        "workbook",
+        "Workbook (.xlsx, up to 1 MiB)",
+        "",
+        "file",
+        true,
+      );
+      file.accept = ".xlsx";
+      formActions(f, "Review import", async () => {
+        const workbook = file.files[0];
+        if (
+          !workbook ||
+          !workbook.name.toLowerCase().endsWith(".xlsx") ||
+          workbook.size > 1048576
+        )
+          throw new Error("Select an .xlsx workbook up to 1 MiB.");
+        confirmAction("Import into your Weekbook?", async () => {
+          const r = await api(endpoint + "/import", "POST", workbook);
+          $("modal").close();
+          await render();
+          toast(`Imported ${r.imported} weeks into your Weekbook.`);
+        });
+      });
+      const link = n("a", "Export my weeks to Excel", "button");
+      link.href = "/api" + endpoint + "/export";
+      c.append(f, link);
+      main.append(c);
+    } else if (view === "feedback") {
+      heading(
+        "Share your feedback",
+        "This form sends private feedback to the Weekbook operator. Feedback is never displayed publicly.",
+      );
+      const f = n("form", "", "card narrow");
+      field(f, "name", "Name", session.user?.full_name || "", "text", true);
+      field(
+        f,
+        "email",
+        "Email address",
+        session.user?.email || "",
+        "email",
+        true,
+      );
+      field(f, "contact", "Contact number", session.user?.contact || "", "tel");
+      field(f, "category", "Category", "General", "text", true, [
+        "General",
+        "Learning content",
+        "Technical issue",
+        "Suggestion",
+      ]);
+      field(f, "message", "Feedback message", "", "textarea", true);
+      formActions(f, "Send private feedback", async (data) => {
+        const result = await api("/feedback", "POST", data);
+        f.reset();
+        toast(result.message);
+      });
+      main.append(f);
+    } else
+      heading(
+        "Page not found",
+        "Choose Interns to browse Weekbooks, or sign in to update your own.",
+      );
+  } catch (error) {
+    if (version === renderVersion) {
+      main.replaceChildren(n("p", error.message, "error"));
+    }
+  } finally {
+    if (version === renderVersion) main.setAttribute("aria-busy", "false");
+  }
+}
+async function refresh() {
+  await render();
+}
+$("modal").addEventListener("close", () => {
+  $("modal").replaceChildren();
 });
-
-el("import").onclick = () => {
-  el("importForm").reset();
-  el("importError").textContent = "";
-  el("importDialog").showModal();
+$("toggle").onclick = () => {
+  const collapsed = document.body.classList.toggle("collapsed");
+  $("toggle").setAttribute("aria-expanded", String(!collapsed));
 };
-el("cancelImport").onclick = () => el("importDialog").close();
-el("importForm").onsubmit = async event => {
-  event.preventDefault();
-  const file = el("workbook").files[0];
-  if (!file || !file.name.toLowerCase().endsWith(".xlsx") || file.size > 1048576) {
-    el("importError").textContent = "Choose an .xlsx file up to 1 MiB.";
-    return;
-  }
-  el("submitImport").disabled = true;
+window.addEventListener("hashchange", () => {
+  $("modal").close();
+  render();
+});
+(async () => {
   try {
-    const result = await request("/api/weeks/import", {method: "POST", body: file});
-    el("search").value = "";
-    await refresh();
-    el("importDialog").close();
-    el("status").textContent = "Imported " + result.imported + " week(s).";
-  } catch (error) { el("importError").textContent = error.message; }
-  finally { el("submitImport").disabled = false; }
-};
+    settings = await api("/settings");
+    document.title = "Weekbook · Intern Learning";
+    await render();
+  } catch (error) {
+    $("main").textContent = "Unable to load Weekbook. " + error.message;
+  }
+})();

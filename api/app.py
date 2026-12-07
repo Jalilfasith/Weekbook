@@ -1,91 +1,730 @@
-"""Weekbook's JSON API. Run with Gunicorn in Docker."""
+"""Weekbook WSGI API. SQLite migrations preserve legacy journal rows."""
+
+import hashlib
+import hmac
+import io
 import json
 import os
 import re
+import secrets
 import sqlite3
+import time
 from contextlib import closing
+from http.cookies import SimpleCookie
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
-from excel_import import MAX_UPLOAD, read_weeks
-
-SAVE_WEEK = """INSERT INTO weeks VALUES (?, ?, ?, ?, 0)
-    ON CONFLICT(week) DO UPDATE SET title=excluded.title, topics=excluded.topics,
-    labs=excluded.labs, sample=0"""
+from openpyxl import Workbook
+from excel_import import MAX_UPLOAD, read_weeks, read_extended
 
 DB = Path(os.environ.get("DB_PATH", "/data/weeks.sqlite3"))
-SAMPLES = [
-    (1, "Linux & networking", "DNS\nHTTP and ports\nLinux services", "Served a static page with Nginx\nChecked listening ports with ss"),
-    (2, "Containers & Compose", "Docker images\nNamed volumes\nService health checks", "Built a Docker image\nConnected a web service to Redis"),
-    (3, "Deploying to the cloud", "EC2 security groups\nReverse proxy routing", "Deployed two apps on EC2\nChecked a backend with curl"),
-]
+SESSION_TTL = 8 * 3600
+EXTRA = {
+    "theory": "",
+    "tools": "",
+    "repositories": "",
+    "attachments": "",
+    "status": "In progress",
+    "published": 1,
+}
+
+
+class HTTPError(Exception):
+    def __init__(self, code, message):
+        self.code, self.message = code, message
+
 
 def connect():
-    db = sqlite3.connect(DB, timeout=5)
+    db = sqlite3.connect(DB, timeout=10)
     db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys=ON")
     return db
+
+
+def password_hash(password):
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(
+        password.encode(), salt=salt, n=32768, r=8, p=1, maxmem=64 * 1024 * 1024
+    )
+    return salt.hex() + ":" + digest.hex()
+
+
+def password_ok(password, saved):
+    salt, digest = saved.split(":")
+    return hmac.compare_digest(
+        hashlib.scrypt(
+            password.encode(),
+            salt=bytes.fromhex(salt),
+            n=32768,
+            r=8,
+            p=1,
+            maxmem=64 * 1024 * 1024,
+        ).hex(),
+        digest,
+    )
+
 
 def initialize():
     DB.parent.mkdir(parents=True, exist_ok=True)
     with closing(connect()) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        existing = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='weeks'").fetchone()
-        db.execute("CREATE TABLE IF NOT EXISTS weeks (week INTEGER PRIMARY KEY, title TEXT, topics TEXT, labs TEXT, sample INTEGER)")
-        if not existing:
-            db.executemany("INSERT OR IGNORE INTO weeks VALUES (?, ?, ?, ?, 1)", SAMPLES)
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS weeks (week INTEGER PRIMARY KEY,title TEXT,topics TEXT,labs TEXT,sample INTEGER)"
+        )
+        columns = {r["name"] for r in db.execute("PRAGMA table_info(weeks)")}
+        for key, default in EXTRA.items():
+            if key not in columns:
+                kind = "INTEGER" if key == "published" else "TEXT"
+                literal = (
+                    str(default) if isinstance(default, int) else "'" + default + "'"
+                )
+                db.execute(
+                    f"ALTER TABLE weeks ADD COLUMN {key} {kind} NOT NULL DEFAULT {literal}"
+                )
+        statements = [
+            """CREATE TABLE IF NOT EXISTS profiles (id INTEGER PRIMARY KEY,full_name TEXT NOT NULL,employee_id TEXT UNIQUE NOT NULL,picture TEXT NOT NULL DEFAULT '',designation TEXT NOT NULL DEFAULT '',department TEXT NOT NULL DEFAULT '',email TEXT UNIQUE NOT NULL,contact TEXT NOT NULL DEFAULT '',active INTEGER NOT NULL DEFAULT 1,role TEXT NOT NULL DEFAULT 'user' CHECK(role IN ('admin','user')),password_hash TEXT NOT NULL)""",
+            "CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY,csrf TEXT NOT NULL,user_id INTEGER REFERENCES profiles(id) ON DELETE CASCADE,expires INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS feedback (id INTEGER PRIMARY KEY,name TEXT,email TEXT,contact TEXT,category TEXT,message TEXT,created INTEGER,status TEXT NOT NULL DEFAULT 'Unread')",
+            "CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY,actor INTEGER,action TEXT,target TEXT,created INTEGER)",
+            "CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1),title TEXT,introduction TEXT,public_name TEXT,employee_id TEXT,designation TEXT)",
+            "CREATE TABLE IF NOT EXISTS rate_limits (key TEXT PRIMARY KEY,count INTEGER,expires INTEGER)",
+            "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY,applied INTEGER)",
+        ]
+        for statement in statements:
+            db.execute(statement)
+        db.execute(
+            "INSERT OR IGNORE INTO settings VALUES (1,'Weekbook','Your weekly record of what you studied and what you built.','Jalil Fasith','0092','DevOps')"
+        )
+        db.execute(
+            "INSERT OR IGNORE INTO schema_migrations VALUES (1,?)", (int(time.time()),)
+        )
+        migrate_intern_workbooks(db)
+    os.chmod(DB, 0o600)
+
+
+def migrate_intern_workbooks(db):
+    """Copy legacy data once; retain original tables as a migration snapshot."""
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS accounts (id INTEGER PRIMARY KEY, user_id TEXT UNIQUE NOT NULL COLLATE NOCASE,full_name TEXT NOT NULL,picture TEXT NOT NULL DEFAULT '',designation TEXT NOT NULL DEFAULT '',department TEXT NOT NULL DEFAULT '',email TEXT NOT NULL DEFAULT '',contact TEXT NOT NULL DEFAULT '',active INTEGER NOT NULL DEFAULT 1,password_hash TEXT NOT NULL)"
+    )
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS journals (id INTEGER PRIMARY KEY,account_id INTEGER UNIQUE REFERENCES accounts(id),legacy INTEGER NOT NULL DEFAULT 0)"
+    )
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS journal_weeks (journal_id INTEGER NOT NULL REFERENCES journals(id),week INTEGER NOT NULL,title TEXT,topics TEXT,labs TEXT,sample INTEGER,theory TEXT NOT NULL DEFAULT '',tools TEXT NOT NULL DEFAULT '',repositories TEXT NOT NULL DEFAULT '',attachments TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'In progress',published INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(journal_id,week))"
+    )
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS intern_sessions (token TEXT PRIMARY KEY,csrf TEXT NOT NULL,user_id INTEGER REFERENCES accounts(id),expires INTEGER NOT NULL)"
+    )
+    if db.execute("SELECT 1 FROM schema_migrations WHERE version=2").fetchone():
+        return
+    db.execute(
+        "INSERT INTO accounts(id,user_id,full_name,picture,designation,department,email,contact,active,password_hash) SELECT id,employee_id,full_name,picture,designation,department,email,contact,active,password_hash FROM profiles"
+    )
+    if db.execute("SELECT 1 FROM weeks LIMIT 1").fetchone():
+        jid = db.execute("INSERT INTO journals(legacy) VALUES (1)").lastrowid
+        db.execute(
+            "INSERT INTO journal_weeks SELECT ?,week,title,topics,labs,sample,theory,tools,repositories,attachments,status,published FROM weeks",
+            (jid,),
+        )
+    db.execute("INSERT INTO journals(account_id) SELECT id FROM accounts")
+    db.execute("INSERT INTO schema_migrations VALUES (2,?)", (int(time.time()),))
+
 
 def clean(payload):
     if not isinstance(payload, dict):
         raise ValueError("Send a JSON object.")
-    values = []
-    for key, limit in (("title", 80), ("topics", 4000), ("labs", 4000)):
-        value = payload.get(key)
-        if not isinstance(value, str) or len(value) > limit:
-            raise ValueError(f"Check {key} (up to {limit} characters).")
-        values.append("\n".join(s.strip() for s in value.splitlines() if s.strip()))
+    values = [
+        field(payload, key, limit)
+        for key, limit in [("title", 80), ("topics", 4000), ("labs", 4000)]
+    ]
     if not values[0] or not any(values[1:]):
         raise ValueError("Add a title and at least one topic or practical.")
     return values
 
+
+def field(data, key, limit=4000, required=False):
+    value = data.get(key, "")
+    if not isinstance(value, str) or len(value) > limit or "\x00" in value:
+        raise ValueError(f"Check {key} (up to {limit} characters).")
+    value = value.strip()
+    if required and not value:
+        raise ValueError(f"{key} is required.")
+    return value
+
+
+def email(data):
+    value = field(data, "email", 254, True).lower()
+    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value):
+        raise ValueError("Enter a valid email address.")
+    return value
+
+
+def links(value):
+    for line in value.splitlines():
+        parsed = urlsplit(line)
+        if (
+            parsed.scheme != "https"
+            or not parsed.netloc
+            or parsed.username
+            or parsed.password
+        ):
+            raise ValueError("Links must be complete HTTPS URLs without credentials.")
+    return value
+
+
+def body(env, raw=False):
+    size = int(env.get("CONTENT_LENGTH") or 0)
+    if not 0 < size <= (MAX_UPLOAD if raw else 65536):
+        raise ValueError("Request is empty or exceeds the upload limit.")
+    content = env["wsgi.input"].read(size)
+    if raw:
+        return content
+    if env.get("CONTENT_TYPE", "").split(";")[0] != "application/json":
+        raise HTTPError(415, "Use application/json.")
+    data = json.loads(content)
+    if not isinstance(data, dict):
+        raise ValueError("Send a JSON object.")
+    return data
+
+
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def session(db, env):
+    cookie = SimpleCookie()
+    try:
+        cookie.load(env.get("HTTP_COOKIE", ""))
+        token = cookie["weekbook_session"].value if "weekbook_session" in cookie else ""
+    except Exception:
+        token = ""
+    row = db.execute(
+        "SELECT * FROM intern_sessions WHERE token=? AND expires>?",
+        (digest(token), time.time()),
+    ).fetchone()
+    user = (
+        db.execute(
+            "SELECT * FROM accounts WHERE id=? AND active=1", (row["user_id"],)
+        ).fetchone()
+        if row and row["user_id"]
+        else None
+    )
+    if row and row["user_id"] and not user:
+        row = None
+    return row, user
+
+
+def new_session(db, env, user_id=None):
+    token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+    db.execute("DELETE FROM intern_sessions WHERE expires<=?", (time.time(),))
+    db.execute(
+        "INSERT INTO intern_sessions VALUES (?,?,?,?)",
+        (digest(token), csrf, user_id, int(time.time()) + SESSION_TTL),
+    )
+    secure = (
+        "; Secure" if os.environ.get("COOKIE_SECURE", "true").lower() != "false" else ""
+    )
+    env["_cookie"] = (
+        f"weekbook_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL}{secure}"
+    )
+    return csrf
+
+
+def rate(env, category, limit):
+    # Separate committed transaction: rejected requests must still consume quota.
+    key = category + ":" + env.get("REMOTE_ADDR", "unknown")
+    now = int(time.time())
+    with closing(connect()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("DELETE FROM rate_limits WHERE expires<=?", (now,))
+        row = db.execute("SELECT count FROM rate_limits WHERE key=?", (key,)).fetchone()
+        if row and row[0] >= limit:
+            raise HTTPError(429, "Too many attempts. Try again in 15 minutes.")
+        db.execute(
+            "INSERT INTO rate_limits VALUES (?,1,?) ON CONFLICT(key) DO UPDATE SET count=count+1",
+            (key, now + 900),
+        )
+
+
+def audit(db, user, action, target):
+    db.execute(
+        "INSERT INTO audit(actor,action,target,created) VALUES (?,?,?,?)",
+        (user["id"], action, str(target), int(time.time())),
+    )
+
+
+def private_profile(db, row):
+    result = {
+        k: row[k]
+        for k in (
+            "id",
+            "user_id",
+            "full_name",
+            "picture",
+            "designation",
+            "department",
+            "email",
+            "contact",
+            "active",
+        )
+    }
+    result["journal_id"] = db.execute(
+        "SELECT id FROM journals WHERE account_id=?", (row["id"],)
+    ).fetchone()[0]
+    return result
+
+
+def directory(db):
+    result = []
+    settings = db.execute("SELECT * FROM settings WHERE id=1").fetchone()
+    for row in db.execute(
+        "SELECT j.id,j.legacy,j.account_id,a.full_name,a.picture,a.designation,a.department FROM journals j LEFT JOIN accounts a ON a.id=j.account_id WHERE a.active=1 OR (j.legacy=1 AND j.account_id IS NULL) ORDER BY a.full_name,j.id"
+    ):
+        item = {
+            k: row[k]
+            for k in ("id", "full_name", "picture", "designation", "department")
+        }
+        if row["account_id"] is None:
+            item.update(
+                full_name=settings["public_name"],
+                picture="",
+                designation=settings["designation"],
+                department="",
+            )
+        item["weeks"] = db.execute(
+            "SELECT count(*) FROM journal_weeks WHERE journal_id=? AND published=1",
+            (row["id"],),
+        ).fetchone()[0]
+        result.append(item)
+    return result
+
+
+def get_journal(db, jid, user, write=False):
+    journal = db.execute(
+        "SELECT j.*,a.active FROM journals j LEFT JOIN accounts a ON a.id=j.account_id WHERE j.id=?",
+        (jid,),
+    ).fetchone()
+    if not journal or (journal["account_id"] is not None and not journal["active"]):
+        raise HTTPError(404, "Weekbook not found.")
+    owner = bool(user and journal["account_id"] == user["id"])
+    if write and not owner:
+        raise HTTPError(
+            403 if user else 401, "Only this intern can update their Weekbook."
+        )
+    return journal, owner
+
+
+def metadata(data):
+    extra = {k: field(data, k) for k in EXTRA if k not in ("status", "published")}
+    for key in ("repositories", "attachments"):
+        links(extra[key])
+    extra["status"] = data.get("status", "In progress")
+    extra["published"] = data.get("published", True)
+    if (
+        extra["status"] not in ("Planned", "In progress", "Completed")
+        or type(extra["published"]) not in (bool, int)
+        or extra["published"] not in (0, 1)
+    ):
+        raise ValueError("Choose a valid status and publication setting.")
+    return extra
+
+
+SAVE_ENTRY = """INSERT INTO journal_weeks(journal_id,week,title,topics,labs,sample) VALUES (?,?,?,?,?,0)
+ON CONFLICT(journal_id,week) DO UPDATE SET title=excluded.title,topics=excluded.topics,labs=excluded.labs,sample=0"""
+
+
+def update_week_metadata(db, jid, number, extra):
+    saved = dict(
+        db.execute(
+            "SELECT * FROM journal_weeks WHERE journal_id=? AND week=?", (jid, number)
+        ).fetchone()
+    )
+    saved.update(extra)
+    db.execute(
+        "UPDATE journal_weeks SET theory=?,tools=?,repositories=?,attachments=?,status=?,published=? WHERE journal_id=? AND week=?",
+        (
+            saved["theory"],
+            saved["tools"],
+            saved["repositories"],
+            saved["attachments"],
+            saved["status"],
+            saved["published"],
+            jid,
+            number,
+        ),
+    )
+
+
 def route(env):
     path, method = env["PATH_INFO"], env["REQUEST_METHOD"]
+    if path == "/api/login" and method == "POST":
+        rate(env, "login", 10)
+    if path == "/api/feedback" and method == "POST":
+        rate(env, "feedback", 5)
     with closing(connect()) as db, db:
+        sess, user = session(db, env)
+        if method not in ("GET", "HEAD"):
+            if not sess or not hmac.compare_digest(
+                env.get("HTTP_X_CSRF_TOKEN", ""), sess["csrf"]
+            ):
+                raise HTTPError(
+                    403, "Reload the page and try again (CSRF token required)."
+                )
+        if path == "/api/session" and method == "GET":
+            return 200, {
+                "csrf": sess["csrf"] if sess else new_session(db, env),
+                "user": private_profile(db, user) if user else None,
+            }
+        if path == "/api/login" and method == "POST":
+            data = body(env)
+            account = db.execute(
+                "SELECT * FROM accounts WHERE user_id=?",
+                (field(data, "user_id", 80, True),),
+            ).fetchone()
+            password = field(data, "password", 128, True)
+            valid = password_ok(
+                password,
+                account["password_hash"] if account else "00" * 16 + ":" + "00" * 64,
+            )
+            if not account or not valid or not account["active"]:
+                raise HTTPError(
+                    401, "User ID or password is incorrect, or the account is inactive."
+                )
+            db.execute("DELETE FROM intern_sessions WHERE token=?", (sess["token"],))
+            csrf = new_session(db, env, account["id"])
+            audit(db, account, "login", account["id"])
+            return 200, {"csrf": csrf, "user": private_profile(db, account)}
+        if path == "/api/logout" and method == "POST":
+            if user:
+                audit(db, user, "logout", user["id"])
+            db.execute("DELETE FROM intern_sessions WHERE token=?", (sess["token"],))
+            return 200, {"csrf": new_session(db, env), "user": None}
         if path == "/api/health" and method == "GET":
-            db.execute("SELECT week FROM weeks LIMIT 1").fetchone()
-            return "200 OK", {"status": "healthy"}
-        if path == "/api/weeks" and method == "GET":
-            return "200 OK", [dict(row) for row in db.execute("SELECT * FROM weeks ORDER BY week DESC")]
-        if path == "/api/weeks/import" and method == "POST":
-            size = int(env.get("CONTENT_LENGTH") or 0)
-            if not 0 < size <= MAX_UPLOAD:
-                raise ValueError("Choose a workbook up to 1 MiB.")
-            entries = read_weeks(env["wsgi.input"].read(size), clean)
-            db.executemany(SAVE_WEEK, entries)
-            return "200 OK", {"imported": len(entries)}
-        match = re.fullmatch(r"/api/weeks/([1-9][0-9]{0,2})", path)
-        if match and method == "DELETE":
-            removed = db.execute("DELETE FROM weeks WHERE week=?", (int(match[1]),))
-            if not removed.rowcount:
-                return "404 Not Found", {"error": "Week already removed."}
-            return "200 OK", {"deleted": int(match[1])}
-        if match and method == "PUT":
-            if env.get("CONTENT_TYPE", "").split(";")[0] != "application/json":
-                return "415 Unsupported Media Type", {"error": "Use application/json."}
-            size = int(env.get("CONTENT_LENGTH") or 0)
-            if not 0 < size <= 65536:
-                raise ValueError("Send a JSON body under 64 KiB.")
-            values = clean(json.loads(env["wsgi.input"].read(size)))
-            db.execute(SAVE_WEEK, (int(match[1]), *values))
-            return "200 OK", {"saved": int(match[1])}
-        return "404 Not Found", {"error": "Unknown API route."}
+            db.execute("SELECT week FROM journal_weeks LIMIT 1")
+            return 200, {"status": "healthy"}
+        if path == "/api/settings" and method == "GET":
+            return 200, {
+                "title": "Weekbook",
+                "introduction": "Your weekly record of what you studied and what you built.",
+            }
+        if path == "/api/interns" and method == "GET":
+            return 200, directory(db)
+        if path == "/api/profile" and method == "GET":
+            if not user:
+                raise HTTPError(401, "Sign in to view your private profile.")
+            return 200, private_profile(db, user)
+        if path == "/api/feedback" and method == "POST":
+            data = body(env)
+            db.execute(
+                "INSERT INTO feedback(name,email,contact,category,message,created) VALUES (?,?,?,?,?,?)",
+                (
+                    field(data, "name", 120, True),
+                    email(data),
+                    field(data, "contact", 40),
+                    field(data, "category", 80, True),
+                    field(data, "message", 4000, True),
+                    int(time.time()),
+                ),
+            )
+            return 201, {
+                "message": "Thank you. Your feedback was sent privately to the Weekbook operator."
+            }
+        match = re.fullmatch(
+            r"/api/interns/([1-9][0-9]*)/weeks(?:/(import|export|[1-9][0-9]{0,2}))?",
+            path,
+        )
+        if not match:
+            raise HTTPError(404, "Unknown API route.")
+        jid = int(match[1])
+        action = match[2]
+        journal, owner = get_journal(
+            db, jid, user, write=method != "GET" or action == "export"
+        )
+        if action is None and method == "GET":
+            return 200, [
+                dict(r)
+                for r in db.execute(
+                    "SELECT * FROM journal_weeks WHERE journal_id=? AND (published=1 OR ?) ORDER BY week DESC",
+                    (jid, owner),
+                )
+            ]
+        if action == "import" and method == "POST":
+            content = body(env, True)
+            entries = read_weeks(content, clean)
+            extended = read_extended(content)
+            for values in extended.values():
+                # Validate all optional columns before writing anything.
+                checked = metadata(values)
+                for key in values:
+                    values[key] = checked[key]
+            db.executemany(SAVE_ENTRY, [(jid, *entry) for entry in entries])
+            for number, values in extended.items():
+                if values:
+                    update_week_metadata(db, jid, number, values)
+            audit(db, user, "import weeks", f"journal:{jid}; count:{len(entries)}")
+            return 200, {"imported": len(entries)}
+        if action == "export" and method == "GET":
+            book = Workbook()
+            sheet = book.active
+            sheet.append(
+                [
+                    "Week",
+                    "Title",
+                    "Topics",
+                    "Practicals",
+                    "Theory",
+                    "Tools",
+                    "Repositories",
+                    "Attachments",
+                    "Status",
+                    "Published",
+                ]
+            )
+            for row in db.execute(
+                "SELECT * FROM journal_weeks WHERE journal_id=? ORDER BY week", (jid,)
+            ):
+                sheet.append(
+                    [row[k] for k in ("week", "title", "topics", "labs", *EXTRA)]
+                )
+                for cell in sheet[sheet.max_row]:
+                    if isinstance(cell.value, str):
+                        cell.data_type = "s"
+            output = io.BytesIO()
+            book.save(output)
+            audit(db, user, "export weeks", f"journal:{jid}")
+            return 200, output.getvalue()
+        if action and action.isdecimal() and method in ("PUT", "DELETE"):
+            number = int(action)
+            if method == "DELETE":
+                if not db.execute(
+                    "DELETE FROM journal_weeks WHERE journal_id=? AND week=?",
+                    (jid, number),
+                ).rowcount:
+                    raise HTTPError(404, "Week already removed.")
+            else:
+                data = body(env)
+                values = clean(data)
+                extra = metadata(data)
+                db.execute(SAVE_ENTRY, (jid, number, *values))
+                update_week_metadata(db, jid, number, extra)
+            audit(db, user, method + " week", f"journal:{jid}; week:{number}")
+            return 200, {"saved" if method == "PUT" else "deleted": number}
+        raise HTTPError(404, "Unknown API route.")
+
 
 def application(env, start_response):
     try:
-        status, data = route(env)
-    except ValueError as exc:
-        status, data = "400 Bad Request", {"error": str(exc)}
-    except sqlite3.Error as exc:
-        print(f"Database error: {exc}", flush=True)
-        status, data = "503 Service Unavailable", {"error": "Database unavailable. Check API logs."}
-    body = json.dumps(data).encode()
-    start_response(status, [("Content-Type", "application/json"), ("Content-Length", str(len(body))), ("Cache-Control", "no-store")])
-    return [body]
+        code, data = route(env)
+    except HTTPError as exc:
+        code, data = exc.code, {"error": exc.message}
+    except (ValueError, UnicodeError) as exc:
+        code, data = 400, {"error": str(exc)}
+    except sqlite3.IntegrityError:
+        code, data = (
+            409,
+            {
+                "error": "Employee ID or email already exists, or the record conflicts with existing data."
+            },
+        )
+    except sqlite3.Error:
+        code, data = (
+            503,
+            {"error": "Database unavailable. Contact the Weekbook operator."},
+        )
+    binary = isinstance(data, bytes)
+    content = data if binary else json.dumps(data).encode()
+    headers = [
+        (
+            "Content-Type",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            if binary
+            else "application/json",
+        ),
+        ("Content-Length", str(len(content))),
+        ("Cache-Control", "no-store"),
+        ("X-Content-Type-Options", "nosniff"),
+        ("Referrer-Policy", "same-origin"),
+    ]
+    if binary:
+        headers.append(
+            ("Content-Disposition", 'attachment; filename="weekbook-export.xlsx"')
+        )
+    if "_cookie" in env:
+        headers.append(("Set-Cookie", env["_cookie"]))
+    from http import HTTPStatus
+
+    start_response(f"{code} {HTTPStatus(code).phrase}", headers)
+    return [content]
+
+
+def create_intern(
+    db,
+    user_id,
+    name,
+    password,
+    email_address="",
+    designation="",
+    department="",
+    picture="",
+    contact="",
+):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", user_id):
+        raise ValueError(
+            "User ID must be 1–80 letters, numbers, dots, underscores or hyphens."
+        )
+    if not 12 <= len(password) <= 128:
+        raise ValueError("Password must be 12–128 characters.")
+    name = field({"name": name}, "name", 120, True)
+    if email_address:
+        email_address = email({"email": email_address})
+    picture = links(field({"picture": picture}, "picture", 2000))
+    designation = field({"designation": designation}, "designation", 120)
+    department = field({"department": department}, "department", 120)
+    contact = field({"contact": contact}, "contact", 40)
+    uid = db.execute(
+        "INSERT INTO accounts(user_id,full_name,password_hash,email,designation,department,picture,contact) VALUES (?,?,?,?,?,?,?,?)",
+        (
+            user_id,
+            name,
+            password_hash(password),
+            email_address,
+            designation,
+            department,
+            picture,
+            contact,
+        ),
+    ).lastrowid
+    jid = db.execute("INSERT INTO journals(account_id) VALUES (?)", (uid,)).lastrowid
+    db.execute(
+        "INSERT INTO audit(actor,action,target,created) VALUES (NULL,'provision intern',?,?)",
+        (str(uid), int(time.time())),
+    )
+    return jid
+
+
+def assign_legacy(db, user_id):
+    account = db.execute(
+        "SELECT id FROM accounts WHERE user_id=?", (user_id,)
+    ).fetchone()
+    if not account:
+        raise ValueError("Intern account not found.")
+    legacy = db.execute(
+        "SELECT id FROM journals WHERE legacy=1 AND account_id IS NULL"
+    ).fetchone()
+    if not legacy:
+        raise ValueError("No unassigned legacy Weekbook exists.")
+    current = db.execute(
+        "SELECT id FROM journals WHERE account_id=?", (account["id"],)
+    ).fetchone()
+    if db.execute(
+        "SELECT 1 FROM journal_weeks WHERE journal_id=? LIMIT 1", (current["id"],)
+    ).fetchone():
+        raise ValueError(
+            "The destination intern already has weeks. No data was changed."
+        )
+    db.execute("DELETE FROM journals WHERE id=?", (current["id"],))
+    db.execute(
+        "UPDATE journals SET account_id=? WHERE id=?", (account["id"], legacy["id"])
+    )
+    db.execute("DELETE FROM intern_sessions WHERE user_id=?", (account["id"],))
+    db.execute(
+        "INSERT INTO audit(actor,action,target,created) VALUES (NULL,'assign legacy Weekbook',?,?)",
+        (str(account["id"]), int(time.time())),
+    )
+
+
+def operator_cli():
+    import argparse
+    import getpass
+
+    parser = argparse.ArgumentParser(
+        description="Private Weekbook account setup. No public registration or administrator panel."
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    create = sub.add_parser("create-intern")
+    create.add_argument("--user-id")
+    create.add_argument("--name")
+    create.add_argument("--email", default="")
+    create.add_argument("--designation", default="Intern")
+    create.add_argument("--department", default="")
+    create.add_argument("--picture", default="")
+    create.add_argument("--contact", default="")
+    for command in ("reset-password", "activate", "deactivate", "assign-legacy"):
+        sub.add_parser(command).add_argument("--user-id", required=True)
+    sub.add_parser("list-interns")
+    sub.add_parser("read-feedback")
+    sub.add_parser("read-audit")
+    args = parser.parse_args()
+    initialize()
+    with closing(connect()) as db, db:
+        if args.command == "create-intern":
+            user_id = args.user_id or input("Intern user ID: ")
+            name = args.name or input("Intern full name: ")
+            password = os.environ.get("INTERN_PASSWORD") or getpass.getpass(
+                "Initial password (12+ characters): "
+            )
+            jid = create_intern(
+                db,
+                user_id,
+                name,
+                password,
+                args.email,
+                args.designation,
+                args.department,
+                args.picture,
+                args.contact,
+            )
+            print(
+                f"Intern created. Weekbook ID: {jid}. Share the user ID and password privately."
+            )
+        elif args.command == "assign-legacy":
+            assign_legacy(db, args.user_id)
+            print("Existing Weekbook assigned without replacing any progress.")
+        elif args.command == "list-interns":
+            for row in db.execute(
+                "SELECT user_id,full_name,active FROM accounts ORDER BY full_name"
+            ):
+                print(json.dumps(dict(row)))
+        elif args.command in ("read-feedback", "read-audit"):
+            rows = db.execute(
+                "SELECT * FROM feedback ORDER BY id DESC"
+                if args.command == "read-feedback"
+                else "SELECT * FROM audit ORDER BY id DESC"
+            )
+            for row in rows:
+                print(json.dumps(dict(row)))
+        else:
+            account = db.execute(
+                "SELECT id FROM accounts WHERE user_id=?", (args.user_id,)
+            ).fetchone()
+            if not account:
+                raise ValueError("Intern account not found.")
+            if args.command == "reset-password":
+                password = os.environ.get("INTERN_PASSWORD") or getpass.getpass(
+                    "New password (12+ characters): "
+                )
+                if not 12 <= len(password) <= 128:
+                    raise ValueError("Password must be 12–128 characters.")
+                db.execute(
+                    "UPDATE accounts SET password_hash=? WHERE id=?",
+                    (password_hash(password), account["id"]),
+                )
+            else:
+                db.execute(
+                    "UPDATE accounts SET active=? WHERE id=?",
+                    (args.command == "activate", account["id"]),
+                )
+            db.execute("DELETE FROM intern_sessions WHERE user_id=?", (account["id"],))
+            db.execute(
+                "INSERT INTO audit(actor,action,target,created) VALUES (NULL,?,?,?)",
+                (args.command, str(account["id"]), int(time.time())),
+            )
+            print("Account updated; existing sessions revoked.")
+
+
+if __name__ == "__main__":
+    try:
+        operator_cli()
+    except (ValueError, sqlite3.IntegrityError) as exc:
+        raise SystemExit("Setup failed: " + str(exc)) from exc

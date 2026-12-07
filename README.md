@@ -1,3 +1,5 @@
+> **Current intern/mentor version:** See [UPGRADE.md](UPGRADE.md) for separate intern Weekbooks, anonymous mentor access, user-ID/password setup, migration, verification, and deployment/rollback instructions. There is no administrator panel or public signup. The historical walkthrough below describes the original single-person tracker; its unauthenticated write examples and old admin instructions no longer apply. CI remains validation-only.
+
 # Weekbook · A Docker learning journal
 
 Build a weekly record of what you studied and what you actually did. Start on Ubuntu with two containers. Finish by releasing those same tested images through Google Artifact Registry and deploying them with a button in GitHub Actions.

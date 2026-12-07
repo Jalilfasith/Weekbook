@@ -1,13 +1,37 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Jalil Fasith · My learning tracker | Weekbook</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
-<body><header><div class="brand"><i aria-hidden="true">W</i> Weekbook</div><span>Jalil Fasith · Employee ID 0092</span></header>
-<main><section class="intro"><div><div class="eyebrow">JALIL FASITH / DEVOPS</div><h1>My learning tracker<span>.</span></h1><p>Your weekly record of what you studied and what you built.</p></div><div class="actions"><button id="import" class="secondary">Import Excel</button><button id="add">＋ Add week</button></div></section>
-<section class="metrics" aria-label="Journal totals"><div><strong id="count">—</strong><span>Weeks logged</span></div><div><strong id="topicsCount">—</strong><span>Topics studied</span></div><div><strong id="labsCount">—</strong><span>Practicals done</span></div></section>
-<section class="layout"><aside><h2>Weekly archive</h2><label for="search" class="sr">Search weeks, topics and practicals</label><input id="search" type="search" placeholder="Search your journal"><nav id="archive" aria-label="Select week"></nav></aside><article id="detail" aria-live="polite"></article></section>
-<p id="status" role="status"></p></main>
-<dialog id="editor"><form id="entry"><div class="dialoghead"><h2 id="formtitle">Add week</h2><button type="button" id="close" aria-label="Close editor">×</button></div><label>Week number<input id="num" type="number" min="1" max="999" required></label><label>Week title<input id="title" maxlength="80" required placeholder="Docker &amp; GitHub Actions"></label><label>Studied topics <small>One per line</small><textarea id="topics" rows="4" maxlength="4000"></textarea></label><label>Practicals done <small>One per line</small><textarea id="labs" rows="4" maxlength="4000"></textarea></label><p id="error" role="alert"></p><button id="save">Save update</button></form></dialog><dialog id="importDialog" aria-labelledby="importTitle">
-<form id="importForm"><h2 id="importTitle">Import weekly updates</h2>
-<p>Use the first sheet, with one row per week. Matching week numbers replace the saved title, topics and practicals.</p>
-<a href="/weekbook-template.xlsx" download>Download Excel template</a>
-<label>Excel workbook (.xlsx, up to 1 MiB)<input id="workbook" type="file" accept=".xlsx" required></label>
-<p role="alert" id="importError"></p><div class="actions"><button type="button" class="secondary" id="cancelImport">Cancel</button><button id="submitImport">Import weeks</button></div></form></dialog></body></html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Weekbook · Learning & Progress</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/app.js"></script>
+  </head>
+  <body class="collapsed">
+    <header>
+      <a class="brand" href="#interns"><i aria-hidden="true">W</i> Weekbook</a>
+      <div class="header-actions">
+        <span id="identity">Mentor view</span
+        ><a id="quick-login" href="#login">Intern Login</a>
+        <button
+          id="toggle"
+          class="secondary"
+          aria-label="Toggle navigation"
+          aria-expanded="false"
+        >
+          Menu
+        </button>
+      </div>
+    </header>
+    <div class="shell">
+      <aside id="sidebar">
+        <nav id="nav" aria-label="Main navigation"></nav>
+      </aside>
+      <main id="main" tabindex="-1" aria-busy="true">
+        <p role="status">Loading your workspace…</p>
+      </main>
+    </div>
+    <div id="toast" role="status" aria-live="polite"></div>
+    <dialog id="modal" aria-labelledby="modalTitle"></dialog>
+  </body>
+</html>
