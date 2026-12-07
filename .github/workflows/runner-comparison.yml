@@ -1,0 +1,37 @@
+
+name: Runner Comparison
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  github-runner:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check GitHub Hosted Runner
+        run: |
+          echo "GitHub Hosted Runner"
+          hostname
+          whoami
+          pwd
+          nproc
+          free -h
+          docker --version
+
+  aws-runner:
+    runs-on: [self-hosted, aws-ec2]
+
+    steps:
+      - name: Check AWS Self Hosted Runner
+        run: |
+          echo "AWS Self Hosted Runner"
+          hostname
+          whoami
+          pwd
+          nproc
+          free -h
+          docker --version
