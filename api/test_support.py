@@ -54,11 +54,12 @@ class ApiCase(unittest.TestCase):
         def start(status, headers):
             result["code"] = int(status[:3])
             result["headers"] = dict(headers)
+            result["cookies"] = "; ".join(v.split(";")[0] for k,v in headers if k=="Set-Cookie")
 
         content = b"".join(app.application(env, start))
         self.headers = result["headers"]
         if "Set-Cookie" in self.headers:
-            self.cookie = self.headers["Set-Cookie"].split(";")[0]
+            self.cookie = result["cookies"]
         payload = (
             content
             if "spreadsheet" in self.headers["Content-Type"]
@@ -67,6 +68,12 @@ class ApiCase(unittest.TestCase):
         if isinstance(payload, dict) and "csrf" in payload:
             self.csrf = payload["csrf"]
         return result["code"], payload
+
+    def as_admin(self):
+        with app.connect() as db:
+            if not db.execute("SELECT 1 FROM accounts WHERE user_id='testadmin'").fetchone():
+                app.provision_admin(db,"testadmin","Admin","long-password-123")
+        self.login("testadmin")
 
     def login(self, name="alice"):
         self.assertEqual(

@@ -15,12 +15,7 @@ let session = { user: null, csrf: "" },
   view = "interns",
   selectedWeek = null,
   renderVersion = 0;
-const isOwner = () =>
-  Boolean(
-    session.user &&
-    currentIntern &&
-    session.user.journal_id === currentIntern.id,
-  );
+const canManage = () => Boolean(session.user?.is_admin && view === "manage/" + currentIntern?.id);
 const weekPath = (suffix = "") =>
   "/interns/" + currentIntern.id + "/weeks" + suffix;
 function toast(message) {
@@ -28,7 +23,16 @@ function toast(message) {
   $("toast").classList.add("show");
   setTimeout(() => $("toast").classList.remove("show"), 6000);
 }
-async function api(path, method = "GET", data) {
+let pendingRefresh;
+async function renew() {
+  if (!pendingRefresh) {
+    pendingRefresh = api("/refresh", "POST", undefined, false)
+      .then(value => session = value)
+      .finally(() => pendingRefresh = null);
+  }
+  return pendingRefresh;
+}
+async function api(path, method = "GET", data, retry = true) {
   const headers = {};
   if (method !== "GET") headers["X-CSRF-Token"] = session.csrf;
   let body;
@@ -38,6 +42,18 @@ async function api(path, method = "GET", data) {
     body = JSON.stringify(data);
   }
   const r = await fetch("/api" + path, { method, headers, body });
+  if (r.status === 401 && path !== "/login") {
+    if (retry && session.user && path !== "/logout") {
+      await renew();
+      return api(path, method, data, false);
+    }
+    session = {user:null, csrf:""};
+    weeks = [];
+    currentIntern = null;
+    $("modal").close();
+    $("main").replaceChildren();
+    location.hash = "login";
+  }
   if (!r.ok) {
     const e = await r.json();
     throw new Error(e.error || "Request failed.");
@@ -58,7 +74,12 @@ function heading(title, description) {
   box.append(
     n(
       "p",
-      "WEEKBOOK / " + (session.user ? "INTERN WORKSPACE" : "MENTOR VIEW"),
+      "WEEKBOOK / " +
+        (session.user?.is_admin
+          ? "ADMINISTRATION"
+          : session.user
+            ? "READ-ONLY ACCOUNT"
+            : "MENTOR VIEW"),
       "eyebrow",
     ),
     n("h1", title),
@@ -73,14 +94,11 @@ function card(title) {
 }
 function nav() {
   const items = [["interns", "Interns"]];
-  if (session.user)
-    items.push(
-      ["my", "My Weekbook"],
-      ["profile", "My Profile"],
-      ["exchange", "Import and Export"],
-    );
-  else items.push(["login", "Intern Login"]);
-  items.push(["feedback", "Feedback"]);
+  if (session.user) {
+    if (session.user.is_admin) items.push(["admin", "Admin Panel"]);
+    if (session.user.is_admin) items.push(["settings","Settings"],["feedback","Feedback"]);
+    items.push(["profile", "My Profile"]);
+  } else items.push(["login", "Login"], ["register", "Register"]);
   $("nav").replaceChildren();
   for (const [key, label] of items) {
     const a = n("a", label);
@@ -95,17 +113,26 @@ function nav() {
         weeks = [];
         currentIntern = null;
         $("modal").close();
-        location.hash = "interns";
+        location.hash = "login";
         await render();
         toast("You have been signed out.");
       }),
     );
   $("identity").textContent = session.user
-    ? session.user.full_name + " · Intern"
+    ? session.user.full_name +
+      (session.user.is_admin ? " · Admin" : " · Read-only")
     : "Mentor view";
   const quick = $("quick-login");
-  quick.textContent = session.user ? "My Weekbook" : "Intern Login";
-  quick.href = session.user ? "#my" : "#login";
+  quick.textContent = session.user?.is_admin
+    ? "Admin Panel"
+    : session.user
+      ? "My Profile"
+      : "Login";
+  quick.href = session.user?.is_admin
+    ? "#admin"
+    : session.user
+      ? "#profile"
+      : "#login";
 }
 function metrics(items) {
   const row = n("div", "", "metrics");
@@ -358,13 +385,7 @@ function editWeek(w = {}) {
     false,
     ["Planned", "In progress", "Completed"],
   );
-  field(
-    f,
-    "published",
-    "Publish for mentors",
-    w.published ?? true,
-    "checkbox",
-  );
+  field(f, "published", "Publish for mentors", w.published ?? true, "checkbox");
   formActions(
     f,
     "Save week",
@@ -399,6 +420,174 @@ function searchBar(placeholder, callback, withStatus = false) {
   input.oninput = () => callback(input.value, select?.value);
   $("main").append(row);
 }
+function randomSecret() {
+  const bytes = new Uint8Array(18);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+function credentialReceipt(userId, password) {
+  const f = modal("Credentials ready");
+  f.append(
+    n(
+      "p",
+      "Share these credentials privately with the intern. The password cannot be retrieved after closing this window.",
+    ),
+  );
+  const user = field(f, "receipt_user", "User ID", userId);
+  user.readOnly = true;
+  const secret = field(
+    f,
+    "receipt_password",
+    "Initial / new password",
+    password,
+  );
+  secret.readOnly = true;
+  f.append(
+    button("Copy credentials", async () => {
+      if (!navigator.clipboard)
+        throw new Error("Select and copy the fields manually.");
+      await navigator.clipboard.writeText(
+        "User ID: " + userId + "\nPassword: " + password,
+      );
+      toast("Credentials copied. Share them privately.");
+    }),
+    button(
+      "Done",
+      () => {
+        $("modal").close();
+      },
+      "secondary",
+    ),
+  );
+  f.onsubmit = (e) => e.preventDefault();
+}
+function editIntern(intern = {}) {
+  const f = modal(intern.id ? "Edit intern" : "Create intern");
+  const name = field(
+    f,
+    "full_name",
+    "Full name",
+    intern.full_name || "",
+    "text",
+    true,
+  );
+  const userId = field(
+    f,
+    "user_id",
+    "User ID",
+    intern.user_id || "",
+    "text",
+    true,
+  );
+  userId.maxLength = 80;
+  userId.pattern = "[A-Za-z0-9][A-Za-z0-9._-]{0,79}";
+  if (!intern.id)
+    f.append(
+      button(
+        "Generate user ID",
+        () => {
+          const base =
+            name.value
+              .normalize("NFKD")
+              .replace(/[^a-zA-Z0-9]+/g, ".")
+              .replace(/^\.+|\.+$/g, "")
+              .toLowerCase()
+              .slice(0, 60) || "intern";
+          userId.value = base + "." + randomSecret().slice(0, 8);
+        },
+        "secondary",
+      ),
+    );
+  const password = field(
+    f,
+    "password",
+    intern.id ? "New password (leave blank to keep)" : "Initial password",
+    intern.id ? "" : randomSecret(),
+    "password",
+    !intern.id,
+  );
+  password.minLength = 12;
+  password.maxLength = 128;
+  f.append(
+    button(
+      "Generate password",
+      () => {
+        password.value = randomSecret();
+      },
+      "secondary",
+    ),
+    button(
+      "Show / hide password",
+      () => {
+        password.type = password.type === "password" ? "text" : "password";
+      },
+      "secondary",
+    ),
+  );
+  for (const [key, label, type] of [
+    ["designation", "Designation", "text"],
+    ["department", "Department", "text"],
+    ["email", "Email address", "email"],
+    ["contact", "Contact number", "tel"],
+    ["picture", "Profile picture URL (HTTPS)", "url"],
+  ])
+    field(f, key, label, intern[key] || "", type);
+  if (intern.id) {
+    field(f, "active", "Account active", intern.active, "checkbox");
+    f.append(
+      n(
+        "p",
+        "Deactivating hides this intern’s Weekbook and blocks sign-in while preserving every week. Saving changes ends their current sessions.",
+      ),
+    );
+  }
+  formActions(
+    f,
+    intern.id ? "Save changes" : "Create account",
+    async (data) => {
+      await api(
+        "/admin/interns" + (intern.id ? "/" + intern.id : ""),
+        intern.id ? "PUT" : "POST",
+        data,
+      );
+      await render();
+      if (data.password) credentialReceipt(data.user_id, data.password);
+      else $("modal").close();
+      toast(intern.id ? "Intern account updated." : "Intern account created.");
+    },
+    true,
+  );
+}
+function deleteIntern(intern) {
+  const f = modal("Delete " + intern.full_name + "?");
+  f.append(
+    n(
+      "p",
+      `This permanently deletes the account and all ${intern.weeks} weekly records. Deactivate the account instead if you want to preserve its progress.`,
+    ),
+  );
+  field(
+    f,
+    "confirm_user_id",
+    "Type user ID " + intern.user_id + " to confirm",
+    "",
+    "text",
+    true,
+  );
+  formActions(
+    f,
+    "Permanently delete",
+    async (data) => {
+      if (data.confirm_user_id !== intern.user_id)
+        throw new Error("The user ID does not match.");
+      await api("/admin/interns/" + intern.id, "DELETE", data);
+      $("modal").close();
+      await render();
+      toast("Intern and weekly records deleted.");
+    },
+    true,
+  );
+}
 function drawJournal() {
   const main = $("main");
   const intro = n("section", "", "intro"),
@@ -412,26 +601,26 @@ function drawJournal() {
   );
   const h = n(
     "h1",
-    isOwner() ? "My learning tracker" : currentIntern.full_name + "’s Weekbook",
+    currentIntern.full_name + "’s Weekbook",
   );
   h.append(n("span", "."));
   title.append(
     h,
     n(
       "p",
-      isOwner()
+      canManage()
         ? settings.introduction
         : "Published learning progress · Read-only mentor view",
     ),
   );
   intro.append(title);
-  if (isOwner()) {
+  if (canManage()) {
     const actions = n("div", "", "actions");
     actions.append(
       button(
         "Import Excel",
         () => {
-          location.hash = "exchange";
+          location.hash = "exchange/" + currentIntern.id;
         },
         "secondary",
       ),
@@ -452,21 +641,7 @@ function drawJournal() {
       visible.reduce((sum, w) => sum + lines(w.labs).length, 0),
     ],
   ]);
-  archive(isOwner());
-  const c = card("Learning progress");
-  const completed = visible.filter((w) => w.status === "Completed");
-  const progress = n("progress");
-  progress.max = Math.max(visible.length, 1);
-  progress.value = completed.length;
-  progress.setAttribute("aria-label", "Completed learning weeks");
-  c.append(
-    n(
-      "p",
-      `${completed.length} of ${visible.length} weeks completed · ${completed.reduce((sum, w) => sum + lines(w.topics).length, 0)} completed topics · ${new Set(visible.flatMap((w) => lines(w.tools).map((t) => t.toLowerCase()))).size} technologies explored`,
-    ),
-    progress,
-  );
-  main.append(c);
+  archive(canManage());
   const timeline = card("Weekly progress timeline");
   for (const w of [...visible].reverse())
     timeline.append(
@@ -479,7 +654,7 @@ function drawJournal() {
     timeline.append(
       n(
         "p",
-        isOwner()
+        canManage()
           ? "Add your first week to start tracking your learning."
           : "No published progress yet.",
       ),
@@ -489,6 +664,8 @@ function drawJournal() {
 async function render() {
   const version = ++renderVersion;
   view = location.hash.slice(1) || "interns";
+  if (view === "dashboard") view = "admin";
+  if (view === "my") view = "profile";
   nav();
   const main = $("main");
   main.replaceChildren(n("p", "Loading…", "loading"));
@@ -498,6 +675,22 @@ async function render() {
     const latest = await api("/session");
     if (version !== renderVersion) return;
     session = latest;
+    if (session.refreshable) await renew();
+    if (version !== renderVersion) return;
+    const authPage = ["login","admin-login","register"].includes(view);
+    const publicPage = view === "interns" || /^intern\/[1-9]\d*$/.test(view);
+    if (authPage && session.user) {
+      location.replace(session.user.is_admin ? "#admin" : "#profile");
+      return;
+    }
+    if (!authPage && !publicPage) {
+      if (!session.user) { location.replace("#login"); return; }
+      if (view !== "profile" && !session.user.is_admin) {
+        location.replace("#profile");
+        toast("Administrator access required.");
+        return;
+      }
+    }
     const records = await api("/interns");
     if (version !== renderVersion) return;
     interns = records;
@@ -558,21 +751,8 @@ async function render() {
       searchBar("Search interns by name or department", draw);
       main.append(list);
       draw();
-    } else if (view === "my" || /^intern\/[1-9][0-9]*$/.test(view)) {
-      if (view === "my" && !session.user) {
-        heading(
-          "Intern sign-in required",
-          "Use the user ID and password provided to you.",
-        );
-        main.append(
-          button("Intern Login", () => {
-            location.hash = "login";
-          }),
-        );
-        return;
-      }
-      const jid =
-        view === "my" ? session.user.journal_id : Number(view.split("/")[1]);
+    } else if (/^(intern|manage)\/[1-9]\d*$/.test(view)) {
+      const jid = Number(view.split("/")[1]);
       const person = interns.find((p) => p.id === jid);
       if (!person) {
         heading(
@@ -581,39 +761,195 @@ async function render() {
         );
         return;
       }
-      const loaded = await api("/interns/" + jid + "/weeks");
+      const loaded = await api("/interns/" + jid + "/weeks" + (view.startsWith("manage/") ? "?manage=1" : ""));
       if (version !== renderVersion) return;
       if (currentIntern?.id !== jid) selectedWeek = null;
       currentIntern = person;
       weeks = loaded;
       drawJournal();
-    } else if (view === "login") {
-      if (session.user) {
-        heading("You are signed in", session.user.full_name);
-        main.append(
-          button("Open my Weekbook", () => {
-            location.hash = "my";
-          }),
-        );
-        return;
-      }
-      heading(
-        "Intern login",
-        "Sign in with your assigned user ID and password. Mentors can browse without signing in.",
-      );
+    } else if (view === "login" || view === "admin-login") {
+      heading("Login", "Sign in to your account or browse published progress without logging in.");
       const f = n("form", "", "card narrow");
-      field(f, "user_id", "User ID", "", "text", true).autocomplete =
-        "username";
-      field(f, "password", "Password", "", "password", true).autocomplete =
-        "current-password";
-      formActions(f, "Sign in", async (data) => {
+      field(f, "user_id", "Username or email", "", "text", true).autocomplete = "username";
+      field(f, "password", "Password", "", "password", true).autocomplete = "current-password";
+      formActions(f, "Login", async data => {
         session = await api("/login", "POST", data);
         currentIntern = null;
         selectedWeek = null;
-        location.hash = "my";
-        toast("Signed in to your Weekbook.");
+        location.replace(session.user.is_admin ? "#admin" : "#profile");
+      });
+      const link = n("a","Register a new account");
+      link.href = "#register";
+      f.append(link);
+      main.append(f);
+    } else if (view === "register") {
+      heading("Register", "New accounts have read-only access. Use at least 12 characters with letters and numbers.");
+      const f = n("form", "", "card narrow");
+      field(f,"full_name","Full name","","text",true).maxLength = 120;
+      field(f,"email","Email address","","email",true).maxLength = 254;
+      field(f,"username","Username","","text",true).pattern = "[A-Za-z0-9][A-Za-z0-9._\\-]{2,79}";
+      for (const [key,label] of [["password","Password"],["confirm_password","Confirm password"]]) {
+        const input = field(f,key,label,"","password",true);
+        input.minLength = 12;
+        input.maxLength = 128;
+      }
+      formActions(f,"Register",async data => {
+        if (!data.full_name.trim()) throw new Error("Enter your full name.");
+        if (data.password !== data.confirm_password) throw new Error("Passwords do not match.");
+        if (!/\p{L}/u.test(data.password) || !/\d/.test(data.password)) throw new Error("Include letters and numbers.");
+        const result = await api("/register","POST",data);
+        location.replace("#login");
+        toast(result.message);
+      });
+      const link = n("a","Back to login");
+      link.href = "#login";
+      f.append(link);
+      main.append(f);
+    } else if (view === "settings") {
+      heading("Settings","Update the application title and learning introduction.");
+      const f = n("form","","card narrow");
+      field(f,"title","Title",settings.title,"text",true);
+      field(f,"introduction","Introduction",settings.introduction,"textarea",true);
+      formActions(f,"Save settings",async data => {
+        settings = await api("/settings","PUT",data);
+        document.title = settings.title;
+        toast("Settings saved.");
       });
       main.append(f);
+    } else if (view === "admin") {
+      heading(
+        "Manage interns",
+        "Create accounts, update intern details, reset passwords, or manage access. Existing passwords are never displayed.",
+      );
+      main.append(button("Create intern", () => editIntern()));
+      const rows = await api("/admin/interns");
+      if (version !== renderVersion) return;
+      const legacy = await api("/admin/legacy");
+      if (version !== renderVersion) return;
+      if (legacy) {
+        const preserved = card("Preserved Weekbook");
+        preserved.append(
+          n(
+            "p",
+            `${legacy.full_name} has ${legacy.weeks} existing weeks. Link these records to the correct intern’s empty account; existing progress will not be overwritten.`,
+          ),
+        );
+        if (rows.length) {
+          const f = n("form");
+          const wrap = n("label", "Intern account to receive these records");
+          const select = n("select");
+          select.name = "intern_id";
+          select.required = true;
+          const blank = n("option", "Choose the correct intern");
+          blank.value = "";
+          select.append(blank);
+          for (const row of rows) {
+            const option = n(
+              "option",
+              row.full_name + " (" + row.user_id + ")",
+            );
+            option.value = String(row.id);
+            select.append(option);
+          }
+          wrap.append(select);
+          f.append(wrap);
+          formActions(f, "Link existing records", async (data) => {
+            const target = rows.find(
+              (row) => row.id === Number(data.intern_id),
+            );
+            if (!target) throw new Error("Choose an intern.");
+            confirmAction(
+              "Link " +
+                legacy.full_name +
+                "’s records to " +
+                target.user_id +
+                "?",
+              async () => {
+                await api(
+                  "/admin/interns/" + target.id + "/assign-legacy",
+                  "POST",
+                  { confirm_user_id: target.user_id },
+                );
+                await render();
+                toast("Existing Weekbook linked. No progress was replaced.");
+              },
+            );
+          });
+          preserved.append(f);
+        } else
+          preserved.append(
+            n(
+              "p",
+              "Create the correct intern account first, then link the existing records here.",
+            ),
+          );
+        main.append(preserved);
+      }
+
+      const tableWrap = n("div", "", "table-wrap");
+      const draw = (query = "") => {
+        tableWrap.replaceChildren();
+        const filtered = rows.filter((row) =>
+          [row.full_name, row.user_id, row.department]
+            .join(" ")
+            .toLowerCase()
+            .includes(query.toLowerCase()),
+        );
+        if (!filtered.length) {
+          tableWrap.append(
+            n(
+              "p",
+              query
+                ? "No matching interns."
+                : "No intern accounts yet. Choose Create intern to add one.",
+            ),
+          );
+          return;
+        }
+        const table = n("table");
+        const head = n("thead"),
+          headRow = n("tr");
+        [
+          "Intern",
+          "User ID",
+          "Department",
+          "Status",
+          "Weeks",
+          "Actions",
+        ].forEach((label) => {
+          const th = n("th", label);
+          th.scope = "col";
+          headRow.append(th);
+        });
+        head.append(headRow);
+        const body = n("tbody");
+        for (const row of filtered) {
+          const tr = n("tr");
+          for (const value of [
+            row.full_name,
+            row.user_id,
+            row.department || "—",
+            row.active ? "Active" : "Inactive",
+            String(row.weeks),
+          ])
+            tr.append(n("td", value));
+          const actions = n("td");
+          actions.append(
+            button("Edit", () => editIntern(row), "secondary"),
+            button("Delete", () => deleteIntern(row), "secondary"),
+          );
+          if (row.active) actions.prepend(button("Manage weeks", () => {
+            location.hash = "manage/" + row.journal_id;
+          }));
+          tr.append(actions);
+          body.append(tr);
+        }
+        table.append(head, body);
+        tableWrap.append(table);
+      };
+      searchBar("Search interns by name, user ID, or department", draw);
+      main.append(tableWrap);
+      draw();
     } else if (view === "profile") {
       if (!session.user) {
         heading(
@@ -648,24 +984,11 @@ async function render() {
         ),
       );
       main.append(c);
-    } else if (view === "exchange") {
-      if (!session.user) {
-        heading(
-          "Intern sign-in required",
-          "Only interns can import or export their own Weekbook.",
-        );
-        main.append(
-          button("Intern Login", () => {
-            location.hash = "login";
-          }),
-        );
-        return;
-      }
-      heading(
-        "Import and export",
-        "Excel changes apply only to your own Weekbook. Other interns’ records are never changed.",
-      );
-      const endpoint = "/interns/" + session.user.journal_id + "/weeks";
+    } else if (/^exchange\/[1-9]\d*$/.test(view)) {
+      const target = interns.find(p => p.id === Number(view.split("/")[1]));
+      if (!target) throw new Error("Weekbook unavailable.");
+      heading("Import and export", "Manage learning records for " + target.full_name);
+      const endpoint = "/interns/" + target.id + "/weeks";
       const c = card("Excel workbooks");
       const template = n("a", "Download Excel template");
       template.href = "/weekbook-template.xlsx";
@@ -695,14 +1018,14 @@ async function render() {
           workbook.size > 1048576
         )
           throw new Error("Select an .xlsx workbook up to 1 MiB.");
-        confirmAction("Import into your Weekbook?", async () => {
+        confirmAction("Import into " + target.full_name + "’s Weekbook?", async () => {
           const r = await api(endpoint + "/import", "POST", workbook);
           $("modal").close();
           await render();
-          toast(`Imported ${r.imported} weeks into your Weekbook.`);
+          toast(`Imported ${r.imported} weeks for ${target.full_name}.`);
         });
       });
-      const link = n("a", "Export my weeks to Excel", "button");
+      const link = n("a", "Export weeks to Excel", "button");
       link.href = "/api" + endpoint + "/export";
       c.append(f, link);
       main.append(c);
@@ -738,7 +1061,7 @@ async function render() {
     } else
       heading(
         "Page not found",
-        "Choose Interns to browse Weekbooks, or sign in to update your own.",
+        "Choose Interns to browse published progress.",
       );
   } catch (error) {
     if (version === renderVersion) {
@@ -765,9 +1088,28 @@ window.addEventListener("hashchange", () => {
 (async () => {
   try {
     settings = await api("/settings");
-    document.title = "Weekbook · Intern Learning";
+    document.title = settings.title + " · Intern Learning";
     await render();
   } catch (error) {
     $("main").textContent = "Unable to load Weekbook. " + error.message;
   }
 })();
+
+
+// Revalidate restored tabs and avoid leaving private DOM in the back-forward cache.
+window.addEventListener("pagehide", () => {
+  $("modal").close();
+  $("main").replaceChildren();
+  $("nav").replaceChildren();
+  $("identity").textContent = "";
+});
+window.addEventListener("pageshow", event => { if (event.persisted) location.reload(); });
+setInterval(async () => {
+  if (!session.user || document.hidden) return;
+  try {
+    const latest = await api("/session");
+    if (latest.refreshable) await renew();
+    else if (!latest.user || latest.user.id !== session.user?.id ||
+             latest.user.is_admin !== session.user?.is_admin) location.reload();
+  } catch { toast("Unable to verify the session. Please reconnect."); }
+}, 60000);

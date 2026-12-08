@@ -1,6 +1,8 @@
+> **Historical migration notes** — [AUTH.md](AUTH.md) supersedes the access rules, setup and testing instructions below. Public registration now creates a restricted account. Only admins edit journals.
+
 # Weekbook: interns and mentors
 
-The current application has **intern accounts and anonymous mentor visitors**, with no administrator panel and no public registration. The original cream background, dark-green cards, lime accents, serif heading, weekly archive, and mobile-responsive layout are retained.
+The current application has **intern accounts and anonymous mentor visitors**, plus an administrator account-management panel and no public registration. The original cream background, dark-green cards, lime accents, serif heading, weekly archive, and mobile-responsive layout are retained.
 
 ## How it works
 
@@ -10,9 +12,23 @@ The current application has **intern accounts and anonymous mentor visitors**, w
 - Draft weeks are visible only to their owner. Interns viewing another intern's Weekbook have the same read-only view as mentors.
 - User IDs, email addresses, contact numbers, passwords and private drafts are excluded from the public directory. The signed-in intern can see their own private profile.
 - Feedback remains private to the operator and is not exposed through any browser listing endpoint. The operator can read feedback and audit records through private commands.
-- Accounts are created, activated, deactivated and reset through private commands on the server. There is no administrator login, account-creation API or public signup page. Old administrator credentials do not grant cross-intern privileges.
+- Administrators create, edit, activate/deactivate, reset passwords and delete intern accounts through the authenticated Admin Panel. Only explicit administrator accounts can use these APIs; former legacy roles do not automatically grant these privileges. No public signup page exists. Administrator privileges do not bypass ownership checks for weekly progress.
 
-## Create an intern account
+## Administrator panel
+
+Open `https://YOUR-HOST/#admin-login` and sign in with the administrator user ID and password. The Admin Panel offers:
+
+- Create intern: enter the name and user ID, or generate an ID; enter a password of at least 12 characters or generate one. The newly set password is shown once after saving so it can be shared privately. Existing passwords are never retrievable.
+- Edit: update name, user ID, designation, department, picture URL, email and contact number. Leave the password blank to retain it, or enter/generate a new one. Saving revokes that intern's current sessions.
+- Active: deactivate to hide the public Weekbook and stop login while preserving records; reactivate to restore access.
+- Delete: requires typing the exact user ID and explicitly removes the intern account, its sessions and its live weekly records. Prefer deactivation to retain history. Existing backups and legacy migration snapshots are not erased by this action.
+- Preserved Weekbook: if an unassigned legacy archive exists, create the correct intern's account, choose it, and confirm Link existing records. The destination must be empty; the operation never replaces existing progress.
+
+The panel cannot edit or delete administrator accounts. Administrators are provisioned through the private command `python app.py create-admin --user-id YOUR-ADMIN-ID --name "Administrator"`, which prompts for a hidden password. An existing user ID is never overwritten. There are no passwords embedded in source files. Session cookies require HTTPS in production.
+
+Schema version 3 adds `is_admin=0` to existing accounts, preserving all records and credentials. A new administrator has no public intern Weekbook. This upgrade does not automatically link Jalil's legacy records to any newly created account.
+
+## Create an intern account from the server
 
 After an approved deployment, run this from the project directory on the server:
 
@@ -43,7 +59,7 @@ docker compose exec api python app.py read-feedback
 docker compose exec api python app.py read-audit
 ```
 
-Resetting a password or changing account status revokes existing sessions. Deactivation also hides that intern's Weekbook from mentors. These commands require server access; there is no equivalent browser administrator panel. Output from `read-feedback` contains private contact information and must be handled accordingly.
+Resetting a password or changing account status revokes existing sessions. Deactivation also hides that intern's Weekbook from mentors. These commands require server access; the authenticated administrator panel also supports intern management. Output from `read-feedback` contains private contact information and must be handled accordingly.
 
 ## Existing progress and migration
 
@@ -68,7 +84,7 @@ Create the correct account first if it does not exist. Assignment refuses to pro
 
 The original four-column workbook (`Week`, `Title`, `Topics`, `Practicals`) is supported. Optional export columns (`Theory`, `Tools`, `Repositories`, `Attachments`, `Status`, `Published`) round-trip correctly. An import changes only the signed-in intern's Weekbook; matching week numbers are updated, other weeks are retained, and invalid workbooks roll back. Four-column imports retain existing extended fields. New imported weeks are published by default; use `Published=0` for drafts. Exports include only the owner's weeks and force user-entered strings to text cells to prevent formula execution.
 
-The API checks ownership using the authenticated session and journal ID for every write and export. Client-supplied owner/account IDs cannot change that scope. Authentication uses salted scrypt password hashes, hashed random session tokens, eight-hour expiry, login rotation, HttpOnly/SameSite cookies, and Secure cookies by default. Changes require a session-bound CSRF header. SQLite values are parameterized. The frontend uses text nodes and Nginx sends a restrictive content-security policy. Administrative browser routes from the previous version are removed.
+The API checks ownership using the authenticated session and journal ID for every write and export. Client-supplied owner/account IDs cannot change that scope. Authentication uses salted scrypt password hashes, hashed random session tokens, eight-hour expiry, login rotation, HttpOnly/SameSite cookies, and Secure cookies by default. Changes require a session-bound CSRF header. SQLite values are parameterized. The frontend uses text nodes and Nginx sends a restrictive content-security policy. The current `/api/admin/` routes enforce administrator authentication and CSRF checks. Obsolete `/api/profiles` and `/api/dashboard` routes remain unavailable.
 
 The database file is mode 0600. Protect host access and backups, and use encrypted disks/backups if required; individual database fields are not separately encrypted. Supporting attachments and profile pictures currently use HTTPS links, not binary uploads.
 
@@ -86,7 +102,7 @@ CI creates two temporary intern accounts and runs `scripts/smoke.py` against its
 
 ## Approved deployment and rollback
 
-The source upgrade does not deploy to EC2, change production data, create real intern credentials, or assign existing progress to a person.
+Deploy only after explicit approval. Provision the requested administrator separately using a hashed password; never create real intern accounts or assign existing progress without an explicit action.
 
 1. Review the source and pass CI. Record the current image tag and Compose project name. Preserve the current project name and the named `journal` volume; do not run `docker compose down -v`.
 2. Before starting the new version, take a consistent SQLite backup using its backup API, copy it to protected storage outside the application volume, and verify restoration against a test copy. Retain the current images. Test this migration on the restored copy first.
@@ -99,5 +115,5 @@ The source upgrade does not deploy to EC2, change production data, create real i
 
 - SQLite is intended for a single instance and local persistent volume, not a database file shared across hosts.
 - Login and feedback limits use the direct API peer and ignore untrusted forwarding headers. Behind the bundled Nginx, requests share a conservative budget of 10 login attempts and 5 feedback submissions per 15 minutes. Larger audiences need reviewed per-client edge limits/trusted-proxy configuration before changing these limits.
-- No self-service registration, email delivery, password recovery or MFA is included. Password resets remain private operator commands.
+- No self-service registration, email delivery, password recovery or MFA is included. Password resets use the authenticated administrator panel or private operator commands.
 - Private feedback and audit history are retained in the database; retention and encrypted backup policies remain operator decisions.

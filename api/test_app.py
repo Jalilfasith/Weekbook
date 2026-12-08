@@ -10,17 +10,17 @@ class JournalTest(ApiCase):
     def test_new_interns_start_with_separate_empty_weekbooks(self):
         self.assertEqual(self.call(self.weeks())[1], [])
         self.assertEqual(self.call(self.weeks(self.bob))[1], [])
-        self.login()
+        self.as_admin()
         self.assertEqual(self.save()[0], 200)
         self.call("/logout", "POST")
-        self.login("bob")
+        self.as_admin()
         self.assertEqual(self.save(self.bob)[0], 200)
         self.assertEqual(len(self.call(self.weeks())[1]), 1)
         self.assertEqual(len(self.call(self.weeks(self.bob))[1]), 1)
         self.assertNotEqual(self.alice, self.bob)
 
     def test_edit_delete_and_restart(self):
-        self.login()
+        self.as_admin()
         self.save()
         self.save(status="Completed")
         app.initialize()
@@ -31,7 +31,7 @@ class JournalTest(ApiCase):
         self.assertEqual(self.call(self.weeks())[1], [])
 
     def test_excel_add_update_retry_and_legacy_metadata(self):
-        self.login()
+        self.as_admin()
         self.save(status="Completed", published=False, tools="Docker")
         content = self.workbook(
             (1, "Changed", "CI", None), (2, "Containers", None, "Built images")
@@ -41,14 +41,14 @@ class JournalTest(ApiCase):
                 self.call(self.weeks(suffix="/import"), "POST", content),
                 (200, {"imported": 2}),
             )
-        row = self.call(self.weeks())[1][1]
+        row = self.call(self.weeks()+"?manage=1")[1][1]
         self.assertEqual(
             (row["title"], row["status"], row["published"], row["tools"]),
             ("Changed", "Completed", 0, "Docker"),
         )
 
     def test_bad_import_rolls_back_and_preserves_both_interns(self):
-        self.login()
+        self.as_admin()
         self.save()
         original = self.call(self.weeks())
         for invalid in [(0, "Invalid", "x", ""), (2, "Duplicate", "x", "")]:
@@ -63,7 +63,7 @@ class JournalTest(ApiCase):
         self.assertEqual(self.call(self.weeks(self.bob))[1], [])
 
     def test_excel_extended_roundtrip_and_formula_safety(self):
-        self.login()
+        self.as_admin()
         data = {
             "title": '=HYPERLINK("bad")',
             "topics": "CI",
@@ -83,7 +83,7 @@ class JournalTest(ApiCase):
         self.assertEqual(
             self.call(self.weeks(suffix="/import"), "POST", content)[0], 200
         )
-        row = self.call(self.weeks())[1][0]
+        row = self.call(self.weeks()+"?manage=1")[1][0]
         for key, value in data.items():
             self.assertEqual(row[key], value)
         book.active["J2"] = "invalid"
@@ -95,7 +95,7 @@ class JournalTest(ApiCase):
 
     def test_validation_and_health(self):
         self.assertEqual(self.call("/health")[0], 200)
-        self.login()
+        self.as_admin()
         for data in [
             [],
             None,
@@ -139,6 +139,7 @@ class JournalTest(ApiCase):
         self.call("/session")
         self.login("jalil")
         self.assertEqual(self.call("/profile")[1]["journal_id"], legacy)
+        self.as_admin()
         self.assertEqual(self.call(self.weeks(legacy, suffix="/17"), "DELETE")[0], 200)
         app.initialize()
         self.assertEqual(self.call(self.weeks(legacy))[1], [])

@@ -68,6 +68,10 @@ request("/api/logout", "POST")
 owner = login(os.environ["INTERN_USER_ID"])
 assert other != owner
 endpoint = f"/api/interns/{owner}/weeks"
+request(endpoint + "/999", "PUT", {}, 403)
+request(endpoint + "/export", expected=403)
+request("/api/logout","POST")
+login("ci-admin")
 book = Workbook()
 book.active.append(["Week", "Title", "Topics", "Practicals"])
 book.active.append([999, "CI smoke test", "Compose", "Checked proxy"])
@@ -76,12 +80,10 @@ book.save(out)
 request(endpoint + "/import", "POST", out.getvalue())
 assert any(w["week"] == 999 for w in request(endpoint))
 assert request(endpoint + "/export")[:2] == b"PK"
-request(f"/api/interns/{other}/weeks/999", "DELETE", expected=403)
-request(f"/api/interns/{other}/weeks/export", expected=403)
 assert not any(w["week"] == 999 for w in request(f"/api/interns/{other}/weeks"))
 request(endpoint + "/999", "DELETE")
 request("/api/logout", "POST")
 request("/api/profile", expected=401)
 print(
-    "Nginx mentor access, intern isolation, authentication, Excel, deletion, and logout checks passed."
+    "Nginx mentor access, admin-only writes, authentication, Excel, deletion, and logout checks passed."
 )

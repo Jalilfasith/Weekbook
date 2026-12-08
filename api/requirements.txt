@@ -1,2 +1,4 @@
 openpyxl==3.1.5
 defusedxml==0.7.1
+bcrypt==5.0.0
+PyJWT==2.10.1
