@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+export PATH=/usr/local/bin:/usr/bin:/bin
+[[ $# == 2 && $1 =~ ^(deploy|rollback|rehearse)$ && $2 =~ ^[0-9a-f]{40}$ ]] || exit 64
+op=$1
+sha=$2
+etc=/etc/weekbook
+state=/var/lib/weekbook-release
+# shellcheck disable=SC1091
+source "$etc/host.env"
+export AWS_REGION WEB_PORT COOKIE_SECURE=true
+export AWS_DEFAULT_REGION="$AWS_REGION"
+export DOCKER_CONFIG
+DOCKER_CONFIG=$(mktemp -d)
+trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+mkdir -p "$state"
+exec 9>"$state/lock"
+flock -n 9 || { echo "Release already running"; exit 1; }
+cd "$etc"
+dc() { docker compose --env-file /dev/null -p weekbook -f "$etc/compose.yaml" "$@"; }
+mount_name() { docker inspect -f '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}' "$1"; }
+image_id() { docker inspect -f '{{.Image}}' "$(dc ps -q "$1")"; }
+check() {
+  dc ps || return 1
+  [[ $(mount_name "$(dc ps -q api)") == "$VOLUME" ]] || return 1
+  local name
+  for name in api web; do
+    [[ $(image_id "$name") == "$(docker image inspect -f '{{.Id}}' "$REGISTRY/$name:$TAG")" ]] || return 1
+  done
+  bash "$etc/probe.sh" "http://127.0.0.1:$WEB_PORT" || return 1
+  bash "$etc/probe.sh" https://weekbook.duckdns.org || return 1
+}
+activate() {
+  dc up -d --no-build --pull never --wait --wait-timeout 120 api web || return 1
+  check || return 1
+}
+write_state() {
+  printf '%s\n' "$1" > "$state/current.tmp"
+  mv "$state/current.tmp" "$state/current"
+}
+restore() {
+  local dir=$1 service
+  export REGISTRY=weekbook-rollback TAG
+  TAG=$(basename "$dir")
+  for service in api web; do
+    docker image inspect "$REGISTRY/$service:$TAG" >/dev/null || return 1
+  done
+  echo "Restoring exact previous images $TAG without changing SQLite"
+  activate || return 1
+  write_state "$(cat "$dir/previous")" || return 1
+}
+export REGISTRY="$ECR/weekbook" TAG="$sha"
+[[ $(mount_name "$(dc ps -q api)") == "$VOLUME" && $VOLUME == weekbook_journal ]]
+[[ $(dc config --format json | jq -r '.volumes.journal.name') == "$VOLUME" ]]
+current=$(cat "$state/current" 2>/dev/null || echo initial)
+if [[ $op == rollback ]]; then
+  [[ $current == "$sha" ]] || { echo "Refusing stale rollback"; exit 1; }
+  restore "$state/$sha"
+  exit 0
+fi
+if [[ $current == "$sha" && $op == deploy ]]; then check; exit 0; fi
+[[ ! -e "$state/$sha" ]] || { echo "Release attempted previously. Review before retry."; exit 1; }
+stage=preflight
+echo "Checking live baseline"
+bash "$etc/probe.sh" "http://127.0.0.1:$WEB_PORT"
+bash "$etc/probe.sh" https://weekbook.duckdns.org
+aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$ECR"
+dc pull api web
+for service in api web; do
+  [[ $(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$REGISTRY/$service:$TAG") == "$sha" ]]
+  [[ $(docker image inspect -f '{{index .Config.Labels "weekbook.compose"}}' "$REGISTRY/$service:$TAG") == "$(sha256sum "$etc/compose.yaml" | awk '{print $1}')" ]] || { echo "Compose drift. Review host configuration."; exit 1; }
+done
+if [[ $op == rehearse ]]; then
+  echo "Preflight only. No containers changed."
+  exit 0
+fi
+dir="$state/$sha"
+mkdir "$dir"
+printf '%s\n' "$current" > "$dir/previous"
+for service in api web; do
+  docker tag "$(image_id "$service")" "weekbook-rollback/$service:$sha"
+done
+db=$(docker volume inspect -f '{{.Mountpoint}}' "$VOLUME")/weeks.sqlite3
+[[ -s "$db" ]]
+python3 - "$db" "$dir/records.sqlite3" <<'PY'
+import sqlite3,sys
+source=sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True,timeout=15)
+dest=sqlite3.connect(sys.argv[2])
+source.backup(dest)
+assert dest.execute("pragma integrity_check").fetchone()[0]=="ok"
+assert dest.execute("select max(version) from schema_migrations").fetchone()[0]==5, "Finish portal v5 before enabling CD"
+print("Verified backup. Journal weeks:",dest.execute("select count(*) from journal_weeks").fetchone()[0])
+dest.close()
+PY
+stage=activate
+if ! activate; then
+  echo "Failed stage $stage. Diagnostics are retained on the instance."
+  dc logs --tail 80 --no-color >"$dir/failure.log" 2>&1 || true
+  if ! restore "$dir"; then echo "ROLLBACK UNHEALTHY. Inspect $dir immediately."; exit 2; fi
+  echo "Previous images restored. Release failed."
+  exit 1
+fi
+write_state "$sha"
+echo "Healthy release $sha"
