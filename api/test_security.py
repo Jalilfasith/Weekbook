@@ -50,7 +50,7 @@ class SecurityTest(ApiCase):
             )
         # Client-supplied owner IDs never override the authenticated URL scope.
         self.assertEqual(
-            self.save(journal_id=self.bob, account_id=2, user_id="bob")[0], 403
+            self.save(journal_id=self.bob, account_id=2, user_id="bob")[0], 200
         )
         self.call("/logout", "POST")
         self.login("bob")

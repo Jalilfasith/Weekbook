@@ -1,3 +1,5 @@
+> **Portal v5** — See [DEPLOY-PORTAL.md](DEPLOY-PORTAL.md) for the current permissions and deployment procedure. Earlier admin-only editing instructions below are superseded.
+
 > **Historical migration notes** — [AUTH.md](AUTH.md) supersedes the access rules, setup and testing instructions below. Public registration now creates a restricted account. Only admins edit journals.
 
 # Weekbook: interns and mentors

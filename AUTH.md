@@ -1,3 +1,5 @@
+> **Portal v5** — See [DEPLOY-PORTAL.md](DEPLOY-PORTAL.md) for the current permissions and deployment procedure. Earlier admin-only editing instructions below are superseded.
+
 # Weekbook authentication upgrade
 
 This version preserves the WSGI API, SQLite journal volume, Nginx and vanilla JavaScript hash router. It supersedes the old intern editing instructions in the historical guides.
