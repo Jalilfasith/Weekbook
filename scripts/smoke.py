@@ -85,5 +85,5 @@ request(endpoint + "/999", "DELETE")
 request("/api/logout", "POST")
 request("/api/profile", expected=401)
 print(
-    "Nginx mentor access, admin-only writes, authentication, Excel, deletion, and logout checks passed."
+    "Nginx mentor access, owner isolation, authentication, Excel, deletion, and logout checks passed."
 )
