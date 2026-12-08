@@ -1,3 +1,5 @@
+> **Portal v5** — See [DEPLOY-PORTAL.md](DEPLOY-PORTAL.md) for the current permissions and deployment procedure. Earlier admin-only editing instructions below are superseded.
+
 > **Current release** — See [AUTH.md](AUTH.md) for JWT authentication, deployment and access rules. The older walkthrough below predates admin-only editing.
 
 # Weekbook · A Docker learning journal

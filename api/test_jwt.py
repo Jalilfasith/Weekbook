@@ -9,12 +9,16 @@ class AuthTest(ApiCase):
 
     def test_registration(self):
         before = self.call("/interns")
-        self.assertEqual(self.call("/register","POST",self.data)[0],201)
+        self.assertEqual(self.call("/register","POST",self.data)[0],202)
         self.assertEqual(self.call("/interns"),before)
         for change,code in [({"username":"other"},409),({"email":"other@example.org"},409),
                             ({"email":"bad"},400),({"confirm_password":"no"},400),
                             ({"password":"short","confirm_password":"short"},400),({"full_name":""},400)]:
             self.assertEqual(self.call("/register","POST",self.data | change)[0],code)
+        self.assertEqual(self.call("/login","POST",dict(user_id="visitor",password=self.data["password"]))[0],401)
+        self.as_admin()
+        self.assertEqual(self.call("/admin/requests/1/approve","POST")[0],200)
+        self.call("/logout","POST")
         for login in ["V@example.org","visitor"]:
             code,result=self.call("/login","POST",dict(user_id=login,password=self.data["password"]))
             self.assertEqual(code,200)

@@ -15,7 +15,102 @@ let session = { user: null, csrf: "" },
   view = "interns",
   selectedWeek = null,
   renderVersion = 0;
-const canManage = () => Boolean(session.user?.is_admin && view === "manage/" + currentIntern?.id);
+const home = u => u.is_admin ? "#admin" : u.mentor ? "#resources" : u.journal_id ? "#manage/"+u.journal_id : "#profile";
+const canManage = () => Boolean(currentIntern && view === "manage/" + currentIntern.id &&
+  (session.user?.is_admin || session.user?.journal_id === currentIntern.id));
+function anchor(text, href, cls="") {
+  const a=n("a",text,cls);
+  a.href=href;
+  return a;
+}
+function welcome(main) {
+  const panel=n("section","","welcome");
+  const intro=n("div","","welcome-copy");
+  intro.append(n("div","WEEKBOOK   /   LEARNING JOURNAL","eyebrow"),
+    n("h1","Your week, in one place."),
+    n("p","Record what you learned, share what you built and find your mentor’s resources."));
+  const choices=n("div","","choices");
+  for (const [label,desc,href] of [
+    ["Mentor View","Browse published journals without signing in.","#interns"],
+    ["Intern Login","Update your weeks, profile and Excel records.","#intern-login"],
+    ["Admin Login","Review requests and manage the programme.","#admin-login"]]) {
+    const link=anchor("",href,"choice");
+    link.append(n("strong",label),n("span",desc),n("b","↗"));
+    choices.append(link);
+  }
+  choices.append(anchor("Request an account","#register"),anchor("Mentor sign-in for sharing","#mentor-login"));
+  panel.append(intro,choices);
+  main.append(panel);
+}
+function profileEditor(main,p) {
+  const f=n("form","","card narrow");
+  if(p.picture) {
+    const image=n("img"); image.src=p.picture; image.alt="Current photo"; image.className="avatar";
+    f.append(image,button("Remove photo",async()=>{await api("/profile/photo","DELETE"); await render();},"secondary"));
+  }
+  const file=field(f,"photo","Public photo · PNG under 1 MiB, up to 2048 × 2048","","file");
+  file.accept="image/png";
+  for(const [key,label] of [["full_name","Full name"],["department","Department"],["designation","Designation"],["contact","Private contact number"],["github","Public GitHub username or profile URL"]])
+    field(f,key,label,p[key],"text",key==="full_name");
+  f.append(n("p","Your name, photo, department, designation and GitHub link appear in Mentor View."));
+  formActions(f,"Save profile",async data=>{
+    delete data.photo;
+    const png=file.files[0];
+    if(png && (png.type!=="image/png" || png.size>1048576)) throw new Error("Choose a PNG under 1 MiB.");
+    await api("/profile","PUT",data);
+    if(png) {
+      try { await api("/profile/photo","PUT",png); }
+      catch(e) { throw new Error("Profile saved. Photo upload failed. "+e.message); }
+    }
+    await render(); toast("Profile saved.");
+  });
+  main.append(f);
+}
+function reviewList(main,rows) {
+  const area=card("Account requests · "+rows.length);
+  if(!rows.length) area.append(n("p","No requests waiting for review."));
+  for(const row of rows) {
+    const item=n("div","","review");
+    item.append(n("strong",row.name+" · "+row.login), n("p",row.email+" · Requested access — "+row.requested));
+    for(const [action,title] of [["approve","Approve intern"],["mentor","Approve mentor"],["reject","Reject"]])
+      item.append(button(title,()=>confirmAction(title+" — "+row.login+"?",async()=>{
+        await api("/admin/requests/"+row.id+"/"+action,"POST");
+        await render();
+      }),action==="approve"?"":"secondary"));
+    area.append(item);
+  }
+  main.append(area);
+}
+function showResources(main,rows) {
+  heading("Resource library","Guides, videos and practice links shared with approved interns.");
+  if(session.user.mentor || session.user.is_admin)
+    main.append(button("Share a resource",()=>{
+      const f=modal("Share a resource");
+      field(f,"title","Title","","text",true);
+      field(f,"url","HTTPS link","","url",true);
+      field(f,"category","Topic, e.g. Docker","","text",true);
+      field(f,"notes","Notes","","textarea");
+      formActions(f,"Share",async data=>{
+        await api("/resources","POST",data); $("modal").close(); await render();
+      },true);
+    }));
+  const grid=n("div","","intern-grid");
+  const draw=(query="")=>{
+    grid.replaceChildren();
+    for(const r of rows.filter(r=>[r.title,r.notes,r.category,r.full_name].join(" ").toLowerCase().includes(query.toLowerCase()))) {
+      const c=card(r.title);
+      const link=anchor("Open resource ↗",r.url,"button");
+      link.target="_blank"; link.rel="noopener noreferrer";
+      c.append(n("p",r.category+" · "+(r.full_name||"Weekbook")),n("p",r.notes),link);
+      if(session.user.is_admin || r.mine) c.append(button("Remove",()=>confirmAction("Remove this link?",async()=>{
+        await api("/resources/"+r.id,"DELETE"); await render();
+      }),"secondary"));
+      grid.append(c);
+    }
+    if(!grid.children.length) grid.append(n("p",query?"No matching resources.":"No links shared yet."));
+  };
+  searchBar("Search by topic, title or mentor",draw); main.append(grid); draw();
+}
 const weekPath = (suffix = "") =>
   "/interns/" + currentIntern.id + "/weeks" + suffix;
 function toast(message) {
@@ -78,7 +173,7 @@ function heading(title, description) {
         (session.user?.is_admin
           ? "ADMINISTRATION"
           : session.user
-            ? "READ-ONLY ACCOUNT"
+            ? session.user.mentor ? "MENTOR" : session.user.journal_id ? "INTERN" : "ACCOUNT"
             : "MENTOR VIEW"),
       "eyebrow",
     ),
@@ -93,10 +188,12 @@ function card(title) {
   return c;
 }
 function nav() {
-  const items = [["interns", "Interns"]];
+  const items = [["interns", "Mentor View"]];
   if (session.user) {
     if (session.user.is_admin) items.push(["admin", "Admin Panel"]);
     if (session.user.is_admin) items.push(["settings","Settings"],["feedback","Feedback"]);
+    if(session.user.journal_id) items.unshift(["manage/"+session.user.journal_id,"My Weekbook"],["exchange/"+session.user.journal_id,"Excel"]);
+    if(session.user.journal_id || session.user.is_admin || session.user.mentor) items.push(["resources","Resources"]);
     items.push(["profile", "My Profile"]);
   } else items.push(["login", "Login"], ["register", "Register"]);
   $("nav").replaceChildren();
@@ -120,19 +217,11 @@ function nav() {
     );
   $("identity").textContent = session.user
     ? session.user.full_name +
-      (session.user.is_admin ? " · Admin" : " · Read-only")
-    : "Mentor view";
+      (session.user.is_admin ? " · Admin" : session.user.mentor ? " · Mentor" : session.user.journal_id ? " · Intern" : " · Read-only")
+    : (view==="interns" || view.startsWith("intern/") ? "Mentor view" : "Welcome");
   const quick = $("quick-login");
-  quick.textContent = session.user?.is_admin
-    ? "Admin Panel"
-    : session.user
-      ? "My Profile"
-      : "Login";
-  quick.href = session.user?.is_admin
-    ? "#admin"
-    : session.user
-      ? "#profile"
-      : "#login";
+  quick.textContent = session.user ? (session.user.is_admin?"Admin Panel":session.user.mentor?"Resources":session.user.journal_id?"My Weekbook":"My Profile") : "Login";
+  quick.href = session.user ? home(session.user) : "#login";
 }
 function metrics(items) {
   const row = n("div", "", "metrics");
@@ -663,7 +752,7 @@ function drawJournal() {
 }
 async function render() {
   const version = ++renderVersion;
-  view = location.hash.slice(1) || "interns";
+  view = location.hash.slice(1) || "login";
   if (view === "dashboard") view = "admin";
   if (view === "my") view = "profile";
   nav();
@@ -677,15 +766,18 @@ async function render() {
     session = latest;
     if (session.refreshable) await renew();
     if (version !== renderVersion) return;
-    const authPage = ["login","admin-login","register"].includes(view);
+    const authPage = ["login","intern-login","admin-login","mentor-login","register"].includes(view);
     const publicPage = view === "interns" || /^intern\/[1-9]\d*$/.test(view);
     if (authPage && session.user) {
-      location.replace(session.user.is_admin ? "#admin" : "#profile");
+      location.replace(home(session.user));
       return;
     }
     if (!authPage && !publicPage) {
       if (!session.user) { location.replace("#login"); return; }
-      if (view !== "profile" && !session.user.is_admin) {
+      const u=session.user;
+      const own=u.journal_id && ["manage/"+u.journal_id,"exchange/"+u.journal_id].includes(view);
+      const resources=view==="resources" && (u.mentor || u.journal_id);
+      if (view !== "profile" && !u.is_admin && !own && !resources) {
         location.replace("#profile");
         toast("Administrator access required.");
         return;
@@ -696,7 +788,12 @@ async function render() {
     interns = records;
     nav();
     main.replaceChildren();
-    if (view === "interns") {
+    if (view === "login") {
+      welcome(main);
+    } else if (view === "resources") {
+      const rows=await api("/resources");
+      if(version===renderVersion) showResources(main,rows);
+    } else if (view === "interns") {
       currentIntern = null;
       weeks = [];
       heading(
@@ -736,6 +833,7 @@ async function render() {
           const link = n("a", "View progress", "button");
           link.href = "#intern/" + person.id;
           c.append(link);
+          if(person.github) c.append(anchor("GitHub ↗","https://github.com/"+person.github,"github-link"));
           list.append(c);
         }
         if (!list.children.length)
@@ -767,25 +865,28 @@ async function render() {
       currentIntern = person;
       weeks = loaded;
       drawJournal();
-    } else if (view === "login" || view === "admin-login") {
-      heading("Login", "Sign in to your account or browse published progress without logging in.");
+    } else if (["intern-login","admin-login","mentor-login"].includes(view)) {
+      const portal=view.split("-")[0];
+      heading(({admin:"Admin Login",intern:"Intern Login",mentor:"Mentor Login"})[portal],"Sign in with your approved account.");
       const f = n("form", "", "card narrow");
       field(f, "user_id", "Username or email", "", "text", true).autocomplete = "username";
       field(f, "password", "Password", "", "password", true).autocomplete = "current-password";
       formActions(f, "Login", async data => {
-        session = await api("/login", "POST", data);
+        session = await api("/login", "POST", {...data,portal});
         currentIntern = null;
         selectedWeek = null;
-        location.replace(session.user.is_admin ? "#admin" : "#profile");
+        location.replace(home(session.user));
       });
       const link = n("a","Register a new account");
       link.href = "#register";
-      f.append(link);
+      if(portal!=="admin") f.append(link);
+      f.append(anchor("Choose another role","#login","github-link"));
       main.append(f);
     } else if (view === "register") {
-      heading("Register", "New accounts have read-only access. Use at least 12 characters with letters and numbers.");
+      heading("Register", "An administrator must approve your request before you can sign in. Use at least 12 characters with letters and numbers.");
       const f = n("form", "", "card narrow");
       field(f,"full_name","Full name","","text",true).maxLength = 120;
+      field(f,"requested","Requested access","intern","text",true,["intern","mentor"]);
       field(f,"email","Email address","","email",true).maxLength = 254;
       field(f,"username","Username","","text",true).pattern = "[A-Za-z0-9][A-Za-z0-9._\\-]{2,79}";
       for (const [key,label] of [["password","Password"],["confirm_password","Confirm password"]]) {
@@ -793,7 +894,7 @@ async function render() {
         input.minLength = 12;
         input.maxLength = 128;
       }
-      formActions(f,"Register",async data => {
+      formActions(f,"Request access",async data => {
         if (!data.full_name.trim()) throw new Error("Enter your full name.");
         if (data.password !== data.confirm_password) throw new Error("Passwords do not match.");
         if (!/\p{L}/u.test(data.password) || !/\d/.test(data.password)) throw new Error("Include letters and numbers.");
@@ -821,6 +922,9 @@ async function render() {
         "Manage interns",
         "Create accounts, update intern details, reset passwords, or manage access. Existing passwords are never displayed.",
       );
+      const requests=await api("/admin/requests");
+      if(version!==renderVersion) return;
+      reviewList(main,requests);
       main.append(button("Create intern", () => editIntern()));
       const rows = await api("/admin/interns");
       if (version !== renderVersion) return;
@@ -968,6 +1072,10 @@ async function render() {
         "Your email address and contact number are not shown to mentors or other interns.",
       );
       const p = session.user;
+      if(p.journal_id) { profileEditor(main,p); return; }
+      if(!p.mentor && !p.is_admin) main.append(button("Request intern access",async()=>{
+        toast((await api("/request-access","POST")).message);
+      }));
       const c = card(p.full_name);
       for (const [key, label] of [
         ["user_id", "User ID"],

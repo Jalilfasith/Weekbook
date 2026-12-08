@@ -68,8 +68,8 @@ request("/api/logout", "POST")
 owner = login(os.environ["INTERN_USER_ID"])
 assert other != owner
 endpoint = f"/api/interns/{owner}/weeks"
-request(endpoint + "/999", "PUT", {}, 403)
-request(endpoint + "/export", expected=403)
+request(f"/api/interns/{other}/weeks" + "/999", "PUT", {}, 403)
+request(f"/api/interns/{other}/weeks" + "/export", expected=403)
 request("/api/logout","POST")
 login("ci-admin")
 book = Workbook()

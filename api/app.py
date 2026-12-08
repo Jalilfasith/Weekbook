@@ -1,6 +1,7 @@
 """Weekbook WSGI API. SQLite migrations preserve legacy journal rows."""
 
 import bcrypt
+from PIL import Image
 import jwt
 import hashlib
 import hmac
@@ -113,6 +114,17 @@ def initialize():
             db.execute("DELETE FROM intern_sessions")
             db.execute("ALTER TABLE intern_sessions ADD COLUMN signing_key BLOB")
             db.execute("INSERT INTO schema_migrations VALUES (4,?)", (int(time.time()),))
+        if not db.execute("SELECT 1 FROM schema_migrations WHERE version=5").fetchone():
+            db.execute("ALTER TABLE accounts ADD COLUMN github TEXT NOT NULL DEFAULT ''")
+            db.execute("ALTER TABLE accounts ADD COLUMN mentor INTEGER NOT NULL DEFAULT 0")
+            db.execute("CREATE TABLE photos(uid INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE, png BLOB NOT NULL)")
+            db.execute("""CREATE TABLE requests(id INTEGER PRIMARY KEY AUTOINCREMENT,
+                login TEXT UNIQUE COLLATE NOCASE, name TEXT, email TEXT UNIQUE COLLATE NOCASE,
+                secret TEXT, requested TEXT NOT NULL DEFAULT 'intern', existing INTEGER UNIQUE REFERENCES accounts(id) ON DELETE CASCADE, created INTEGER)""")
+            db.execute("""CREATE TABLE resources(id INTEGER PRIMARY KEY AUTOINCREMENT,
+                author INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+                title TEXT, url TEXT, category TEXT, notes TEXT, created INTEGER)""")
+            db.execute("INSERT INTO schema_migrations VALUES (5,?)",(int(time.time()),))
     os.chmod(DB, 0o600)
 
 
@@ -276,9 +288,99 @@ def register(db, data):
         raise HTTPError(409, "Username already exists.")
     if db.execute("SELECT 1 FROM accounts WHERE email=? COLLATE NOCASE", (address,)).fetchone():
         raise HTTPError(409, "Email already registered.")
-    db.execute("INSERT INTO accounts(user_id,full_name,email,password_hash,is_admin) VALUES (?,?,?,?,0)",
-               (login, name, address, password_hash(password)))
-    return 201, {"message":"Registration successful. Please sign in."}
+    if db.execute("SELECT 1 FROM requests WHERE login=? OR email=?", (login,address)).fetchone():
+        raise HTTPError(409,"A request already exists for that username or email.")
+    db.execute("INSERT INTO requests(login,name,email,secret,requested,created) VALUES (?,?,?,?,?,?)",
+               (login,name,address,password_hash(password),"mentor" if data.get("requested")=="mentor" else "intern",int(time.time())))
+    return 202, {"message":"Request submitted. Sign in after administrator approval."}
+
+
+def review(db, user, path, method):
+    if path == "/api/admin/requests" and method == "GET":
+        return 200, [dict(r) for r in db.execute("SELECT id,login,name,email,requested,created FROM requests ORDER BY id")]
+    match = re.fullmatch(r"/api/admin/requests/(\d+)/(approve|reject|mentor)", path)
+    if not match or method != "POST":
+        raise HTTPError(404,"Unknown request.")
+    req = db.execute("SELECT * FROM requests WHERE id=?", (match[1],)).fetchone()
+    if not req:
+        raise HTTPError(404,"Request already reviewed.")
+    if match[2] != "reject":
+        uid = req["existing"]
+        if uid is None:
+            if db.execute("SELECT 1 FROM accounts WHERE user_id=? OR email=? COLLATE NOCASE",(req["login"],req["email"])).fetchone():
+                raise HTTPError(409,"Account exists. Review the request before rejecting it.")
+            uid = db.execute("INSERT INTO accounts(user_id,full_name,email,password_hash) VALUES (?,?,?,?)",
+                             (req["login"],req["name"],req["email"],req["secret"])).lastrowid
+        if match[2] == "mentor":
+            db.execute("UPDATE accounts SET mentor=1 WHERE id=?", (uid,))
+        else:
+            db.execute("INSERT INTO journals(account_id) VALUES (?)",(uid,))
+        db.execute("DELETE FROM intern_sessions WHERE user_id=?", (uid,))
+    db.execute("DELETE FROM requests WHERE id=?", (req["id"],))
+    audit(db,user,"request "+match[2],req["id"])
+    return 200, {"message":"Request reviewed."}
+
+
+def workspace(db,user,path,method,env):
+    if not user:
+        raise HTTPError(401,"Please sign in.")
+    uid = user["id"]
+    journal = db.execute("SELECT id FROM journals WHERE account_id=?", (uid,)).fetchone()
+    if path == "/api/request-access" and method=="POST" and not (journal or user["mentor"] or user["is_admin"]):
+        if db.execute("SELECT 1 FROM requests WHERE existing=?", (uid,)).fetchone():
+            raise HTTPError(409,"Your request is awaiting review.")
+        db.execute("INSERT INTO requests(login,name,email,existing,created) VALUES (?,?,?,?,?)",
+                   (user["user_id"],user["full_name"],user["email"],uid,int(time.time())))
+        return 202, {"message":"Request submitted for approval."}
+    if path == "/api/profile" and method=="PUT" and journal:
+        data = body(env)
+        gh = field(data,"github",100).removeprefix("https://github.com/").rstrip("/")
+        if gh and not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?",gh):
+            raise ValueError("Enter a GitHub username or profile URL.")
+        db.execute("UPDATE accounts SET full_name=?,department=?,designation=?,contact=?,github=? WHERE id=?",
+                   (field(data,"full_name",120,True),field(data,"department",120),field(data,"designation",120),
+                    field(data,"contact",40),gh,uid))
+    elif path == "/api/profile/photo" and method in ("PUT","DELETE") and journal:
+        if method=="DELETE":
+            db.execute("DELETE FROM photos WHERE uid=?", (uid,))
+            db.execute("UPDATE accounts SET picture='' WHERE id=?", (uid,))
+        else:
+            content=body(env,True)
+            try:
+                with Image.open(io.BytesIO(content), formats=["PNG"]) as img:
+                    if max(img.size)>2048 or img.is_animated:
+                        raise ValueError("Use a static PNG up to 2048 pixels per side.")
+                    img.thumbnail((384,384))
+                    clean_image=img.convert("RGBA")
+                    clean_image.info.clear()
+                    out=io.BytesIO()
+                    clean_image.save(out,"PNG")
+            except (OSError,Image.DecompressionBombError,SyntaxError,OverflowError) as exc:
+                raise ValueError("Choose a valid PNG under 1 MiB.") from exc
+            db.execute("INSERT OR REPLACE INTO photos VALUES (?,?)",(uid,out.getvalue()))
+    elif path.startswith("/api/resources") and (journal or user["mentor"] or user["is_admin"]):
+        if path=="/api/resources" and method=="GET":
+            return 200,[dict(r) for r in db.execute("""SELECT r.id,r.title,r.url,r.notes,r.category,a.full_name,r.author=? AS mine
+                FROM resources r LEFT JOIN accounts a ON a.id=r.author ORDER BY r.id DESC""",(uid,))]
+        if not (user["mentor"] or user["is_admin"]):
+            raise HTTPError(403,"Only approved mentors and admins can share resources.")
+        if path=="/api/resources" and method=="POST":
+            data=body(env)
+            url=field(data,"url",1500,True)
+            if not re.fullmatch(r"https://[^\s\\]+",url):
+                raise ValueError("Enter one HTTPS link.")
+            db.execute("INSERT INTO resources(author,title,url,category,notes,created) VALUES (?,?,?,?,?,?)",
+                       (uid,field(data,"title",120,True),links(url),field(data,"category",60,True),
+                        field(data,"notes",800),int(time.time())))
+        elif method=="DELETE" and re.fullmatch(r"/api/resources/\d+",path):
+            if not db.execute("DELETE FROM resources WHERE id=? AND (author=? OR ?)",(path.split("/")[-1],uid,user["is_admin"])).rowcount:
+                raise HTTPError(403,"You can only remove your own links.")
+        else:
+            raise HTTPError(404,"Unknown resource.")
+    else:
+        raise HTTPError(403,"Approved access required.")
+    audit(db,user,method+" "+path,uid)
+    return 200, {"message":"Saved."}
 
 
 def rate(env, category, limit):
@@ -323,6 +425,10 @@ def private_profile(db, row):
         "SELECT id FROM journals WHERE account_id=?", (row["id"],)
     ).fetchone()
     result["journal_id"] = journal[0] if journal else None
+    result["mentor"] = bool(row["mentor"])
+    result["github"] = row["github"]
+    if journal and db.execute("SELECT 1 FROM photos WHERE uid=?",(row["id"],)).fetchone():
+        result["picture"] = "/api/photos/"+str(journal[0])
     result["is_admin"] = bool(row["is_admin"])
     return result
 
@@ -331,7 +437,7 @@ def directory(db):
     result = []
     settings = db.execute("SELECT * FROM settings WHERE id=1").fetchone()
     for row in db.execute(
-        "SELECT j.id,j.legacy,j.account_id,a.full_name,a.picture,a.designation,a.department FROM journals j LEFT JOIN accounts a ON a.id=j.account_id WHERE a.active=1 OR (j.legacy=1 AND j.account_id IS NULL) ORDER BY a.full_name,j.id"
+        "SELECT j.id,j.legacy,j.account_id,a.github,a.full_name,a.picture,a.designation,a.department FROM journals j LEFT JOIN accounts a ON a.id=j.account_id WHERE a.active=1 OR (j.legacy=1 AND j.account_id IS NULL) ORDER BY a.full_name,j.id"
     ):
         item = {
             k: row[k]
@@ -344,6 +450,10 @@ def directory(db):
                 designation=settings["designation"],
                 department="",
             )
+        if row["github"]:
+            item["github"]=row["github"]
+        if db.execute("SELECT 1 FROM photos WHERE uid=?",(row["account_id"],)).fetchone():
+            item["picture"]="/api/photos/"+str(row["id"])
         item["weeks"] = db.execute(
             "SELECT count(*) FROM journal_weeks WHERE journal_id=? AND published=1",
             (row["id"],),
@@ -359,7 +469,7 @@ def get_journal(db, jid, user, write=False):
     ).fetchone()
     if not journal or (journal["account_id"] is not None and not journal["active"]):
         raise HTTPError(404, "Weekbook not found.")
-    owner = bool(user and user["is_admin"])
+    owner = bool(user and (user["is_admin"] or journal["account_id"] == user["id"]))
     if write and not owner:
         raise HTTPError(
             403 if user else 401, "Administrator access required."
@@ -421,7 +531,8 @@ def route(env):
             db.execute("BEGIN IMMEDIATE")
         sess, user = session(db, env)
         if method != "GET" and path not in ("/api/login","/api/register","/api/logout","/api/refresh"):
-            if not user or not user["is_admin"]:
+            scoped = re.fullmatch(r"/api/(?:interns/[1-9][0-9]*/weeks/(?:import|[1-9][0-9]{0,2})|profile(?:/photo)?|request-access|resources(?:/[0-9]+)?)",path)
+            if not user or not (user["is_admin"] or scoped):
                 raise HTTPError(403 if user else 401, "Administrator access required.")
         if path in ("/api/logout", "/api/refresh") and (not sess or not sess["user_id"]):
             raise HTTPError(401, "Sign in again.")
@@ -432,6 +543,15 @@ def route(env):
                 raise HTTPError(
                     403, "Reload the page and try again (CSRF token required)."
                 )
+        photo=re.fullmatch(r"/api/photos/([1-9][0-9]{0,17})",path)
+        if photo and method=="GET":
+            row=db.execute("SELECT p.png FROM photos p JOIN accounts a ON a.id=p.uid JOIN journals j ON j.account_id=a.id WHERE a.active=1 AND j.id=?",(photo[1],)).fetchone()
+            if not row:
+                raise HTTPError(404,"Photo unavailable.")
+            env["_png"]=True
+            return 200,row[0]
+        if path in ("/api/request-access","/api/profile/photo") or path.startswith("/api/resources") or (path=="/api/profile" and method=="PUT"):
+            return workspace(db,user,path,method,env)
         if path == "/api/session" and method == "GET":
             return 200, {
                 "refreshable": bool(sess and sess["user_id"] and not user),
@@ -461,6 +581,9 @@ def route(env):
                 raise HTTPError(
                     401, "User ID or password is incorrect, or the account is inactive."
                 )
+            portal=data.get("portal")
+            if portal and portal != ("admin" if account["is_admin"] else "mentor" if account["mentor"] else "intern"):
+                raise HTTPError(403,"Choose the login for your account type.")
             db.execute("DELETE FROM intern_sessions WHERE token=?", (sess["token"],))
             if not account["password_hash"].startswith("$2"):
                 db.execute("UPDATE accounts SET password_hash=? WHERE id=?", (password_hash(password),account["id"]))
@@ -509,6 +632,8 @@ def route(env):
         if path.startswith("/api/admin/"):
             if not user or not user["is_admin"]:
                 raise HTTPError(403 if user else 401, "Administrator access required.")
+            if path.startswith("/api/admin/requests"):
+                return review(db,user,path,method)
             return admin_route(db, user, path, method, env)
         match = re.fullmatch(
             r"/api/interns/([1-9][0-9]*)/weeks(?:/(import|export|[1-9][0-9]{0,2}))?",
@@ -807,7 +932,9 @@ def application(env, start_response):
         ("X-Content-Type-Options", "nosniff"),
         ("Referrer-Policy", "same-origin"),
     ]
-    if binary:
+    if binary and env.get("_png"):
+        headers[0]=("Content-Type","image/png")
+    elif binary:
         headers.append(
             ("Content-Disposition", 'attachment; filename="weekbook-export.xlsx"')
         )
@@ -902,7 +1029,7 @@ def operator_cli():
     import getpass
 
     parser = argparse.ArgumentParser(
-        description="Private Weekbook administrator and intern setup. Public registration is read-only."
+        description="Private Weekbook administrator and intern setup. Registration requires approval."
     )
     sub = parser.add_subparsers(dest="command", required=True)
     admin = sub.add_parser("create-admin")

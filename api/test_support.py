@@ -62,7 +62,7 @@ class ApiCase(unittest.TestCase):
             self.cookie = result["cookies"]
         payload = (
             content
-            if "spreadsheet" in self.headers["Content-Type"]
+            if self.headers["Content-Type"] != "application/json"
             else json.loads(content)
         )
         if isinstance(payload, dict) and "csrf" in payload:

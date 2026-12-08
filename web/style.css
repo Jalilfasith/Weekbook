@@ -711,3 +711,22 @@ a {
     display: none;
   }
 }
+
+/* Role chooser and workspace */
+.welcome {display:grid;grid-template-columns:1fr 1.12fr;background:#fffef8;border:1px solid var(--line);border-radius:26px;overflow:hidden;margin:clamp(18px,5vw,68px) 0;box-shadow:0 18px 45px #163a2710}
+.welcome-copy {position:relative;background:radial-gradient(circle at 100% 100%,#476e48 0 19%,transparent 19.3%),radial-gradient(circle at 100% 100%,#2b6048 0 33%,transparent 33.3%),#133f33;color:#fffcef;padding:clamp(28px,5vw,68px) clamp(24px,4vw,52px) 100px}
+.welcome-copy h1 {font:normal clamp(42px,5.2vw,76px)/1.01 Georgia,serif;letter-spacing:-.048em;color:inherit;margin:36px 0 22px}
+.welcome-copy p {line-height:1.6;color:#e2ecdf;max-width:32ch}
+.welcome-copy .eyebrow {color:var(--acid)}
+.choices {display:grid;gap:14px;padding:clamp(20px,4vw,48px);align-content:center}
+.choices>a,.github-link,.narrow>a {color:var(--green);font-weight:600;font-size:.91rem;text-underline-offset:4px}
+.choices .choice {display:grid;grid-template-columns:1fr auto;align-items:center;gap:6px 12px;text-decoration:none;border:1px solid var(--line);border-radius:15px;padding:20px;background:#fafbf5}
+.choice strong {font-size:1.18rem}
+.choice span {grid-column:1;font-weight:400;line-height:1.5}
+.choice b {grid-area:1/2/3/3;font-size:1.35rem}
+.choice:hover,.choice:focus-visible {background:#e9f4cd;border-color:var(--green)}
+.review {padding:16px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}
+.review button,.github-link,.narrow>a {display:inline-block;margin:10px 12px 6px 0}
+.github-link {margin-left:12px}
+#nav {flex-wrap:wrap}
+@media(max-width:760px){.welcome{grid-template-columns:1fr}.welcome-copy{padding-bottom:38px}.welcome-copy h1{margin:18px 0}.choices .choice{padding:16px}}
