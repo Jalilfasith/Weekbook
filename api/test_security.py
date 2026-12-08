@@ -18,7 +18,7 @@ class SecurityTest(ApiCase):
         self.assertNotIn("private-alice", json.dumps(rows))
 
     def test_mentor_can_read_published_weeks_but_cannot_write(self):
-        self.login()
+        self.as_admin()
         self.save()
         self.save(number=2, published=False)
         self.call("/logout", "POST")
@@ -34,7 +34,7 @@ class SecurityTest(ApiCase):
         self.assertEqual(self.call("/profile")[0], 401)
 
     def test_intern_cannot_read_drafts_or_modify_another_weekbook(self):
-        self.login("bob")
+        self.as_admin()
         self.save(self.bob, published=False)
         self.call("/logout", "POST")
         self.login()
@@ -50,11 +50,11 @@ class SecurityTest(ApiCase):
             )
         # Client-supplied owner IDs never override the authenticated URL scope.
         self.assertEqual(
-            self.save(journal_id=self.bob, account_id=2, user_id="bob")[0], 200
+            self.save(journal_id=self.bob, account_id=2, user_id="bob")[0], 403
         )
         self.call("/logout", "POST")
         self.login("bob")
-        self.assertEqual(self.call(self.weeks(self.bob))[1][0]["published"], 0)
+        self.assertEqual(self.call(self.weeks(self.bob))[1], [])
         self.assertEqual(self.call("/profile")[1]["contact"], "private-bob")
 
     def test_old_admin_routes_and_account_creation_are_not_exposed(self):
@@ -71,9 +71,8 @@ class SecurityTest(ApiCase):
                 ("/weeks", "GET"),
                 ("/weeks/1", "PUT"),
                 ("/feedback", "GET"),
-                ("/register", "POST"),
             ]:
-                self.assertEqual(self.call(path, method, {})[0], 404)
+                self.assertEqual(self.call(path, method, {})[0], 404 if method=="GET" else (403 if authenticated else 401))
 
     def test_csrf_rotation_expiry_logout(self):
         self.assertEqual(
@@ -101,7 +100,7 @@ class SecurityTest(ApiCase):
             db.execute("UPDATE intern_sessions SET expires=?", (time.time() - 1,))
         self.assertEqual(self.call("/profile")[0], 401)
         self.call("/session")
-        for attribute in ["HttpOnly", "SameSite=Lax", "Secure"]:
+        for attribute in ["HttpOnly", "SameSite=Strict", "Secure"]:
             self.assertIn(attribute, self.headers["Set-Cookie"])
 
     def test_deactivated_account_hidden_and_old_session_denied(self):
@@ -122,6 +121,8 @@ class SecurityTest(ApiCase):
             "category": "General",
             "message": "<script>alert(1)</script>",
         }
+        self.assertEqual(self.call("/feedback","POST",data)[0],401)
+        self.as_admin()
         code, result = self.call("/feedback", "POST", data)
         self.assertEqual(code, 201)
         self.assertNotIn("mentor@example.com", str(result))
@@ -152,6 +153,10 @@ class SecurityTest(ApiCase):
             "category": "General",
             "message": "hello",
         }
+        # Exercise feedback quota independently of the exhausted login quota.
+        with app.connect() as db:
+            db.execute("DELETE FROM rate_limits WHERE key LIKE 'login:%'")
+        self.as_admin()
         for _ in range(5):
             self.assertEqual(self.call("/feedback", "POST", data)[0], 201)
         self.assertEqual(self.call("/feedback", "POST", data)[0], 429)
@@ -168,7 +173,7 @@ class SecurityTest(ApiCase):
         self.assertEqual(self.call("/profile")[1]["user_id"], "alice")
 
     def test_audit_targets_include_weekbook_identity_and_no_contact_data(self):
-        self.login()
+        self.as_admin()
         self.save()
         self.call(self.weeks(suffix="/1"), "DELETE")
         with app.connect() as db:
@@ -213,7 +218,7 @@ class SecurityTest(ApiCase):
         )
 
     def test_legacy_assignment_refuses_nonempty_destination(self):
-        self.login()
+        self.as_admin()
         self.save()
         with app.connect() as db:
             legacy = db.execute("INSERT INTO journals(legacy) VALUES (1)").lastrowid

@@ -1,5 +1,7 @@
 """Weekbook WSGI API. SQLite migrations preserve legacy journal rows."""
 
+import bcrypt
+import jwt
 import hashlib
 import hmac
 import io
@@ -42,14 +44,14 @@ def connect():
 
 
 def password_hash(password):
-    salt = secrets.token_bytes(16)
-    digest = hashlib.scrypt(
-        password.encode(), salt=salt, n=32768, r=8, p=1, maxmem=64 * 1024 * 1024
-    )
-    return salt.hex() + ":" + digest.hex()
+    return bcrypt.hashpw(hashlib.sha256(password.encode()).hexdigest().encode(),
+                         bcrypt.gensalt(rounds=12)).decode()
 
 
 def password_ok(password, saved):
+    if saved.startswith("$2"):
+        return bcrypt.checkpw(hashlib.sha256(password.encode()).hexdigest().encode(), saved.encode())
+    # Legacy scrypt records are upgraded after a successful login.
     salt, digest = saved.split(":")
     return hmac.compare_digest(
         hashlib.scrypt(
@@ -99,6 +101,18 @@ def initialize():
             "INSERT OR IGNORE INTO schema_migrations VALUES (1,?)", (int(time.time()),)
         )
         migrate_intern_workbooks(db)
+        account_columns = {r["name"] for r in db.execute("PRAGMA table_info(accounts)")}
+        if "is_admin" not in account_columns:
+            db.execute(
+                "ALTER TABLE accounts ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0"
+            )
+        db.execute(
+            "INSERT OR IGNORE INTO schema_migrations VALUES (3,?)", (int(time.time()),)
+        )
+        if not db.execute("SELECT 1 FROM schema_migrations WHERE version=4").fetchone():
+            db.execute("DELETE FROM intern_sessions")
+            db.execute("ALTER TABLE intern_sessions ADD COLUMN signing_key BLOB")
+            db.execute("INSERT INTO schema_migrations VALUES (4,?)", (int(time.time()),))
     os.chmod(DB, 0o600)
 
 
@@ -212,23 +226,59 @@ def session(db, env):
     )
     if row and row["user_id"] and not user:
         row = None
+    if user:
+        try:
+            claims = jwt.decode(cookie["wb_access"].value, row["signing_key"],
+                                algorithms=["HS256"], issuer="weekbook", audience="weekbook-api",
+                                options={"require": ["sub", "iat", "exp", "sid"]})
+            if claims["sub"] != str(user["id"]) or claims["sid"] != row["token"]:
+                user = None
+        except (KeyError, jwt.InvalidTokenError, TypeError, ValueError):
+            user = None
     return row, user
 
 
-def new_session(db, env, user_id=None):
-    token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
-    db.execute("DELETE FROM intern_sessions WHERE expires<=?", (time.time(),))
-    db.execute(
-        "INSERT INTO intern_sessions VALUES (?,?,?,?)",
-        (digest(token), csrf, user_id, int(time.time()) + SESSION_TTL),
-    )
-    secure = (
-        "; Secure" if os.environ.get("COOKIE_SECURE", "true").lower() != "false" else ""
-    )
-    env["_cookie"] = (
-        f"weekbook_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL}{secure}"
-    )
+ACCESS_TTL = 600
+
+
+def new_session(db, env, user_id=None, expires=None, csrf=None):
+    token = secrets.token_urlsafe(32)
+    csrf = csrf or secrets.token_urlsafe(32)
+    now = int(time.time())
+    expires = expires or now + SESSION_TTL
+    key = secrets.token_bytes(32) if user_id else None
+    db.execute("DELETE FROM intern_sessions WHERE expires<=?", (now,))
+    db.execute("INSERT INTO intern_sessions VALUES (?,?,?,?,?)",
+               (digest(token), csrf, user_id, expires, key))
+    secure = "" if os.getenv("COOKIE_SECURE", "true").lower() == "false" else "; Secure"
+    flags = "; Path=/; HttpOnly; SameSite=Strict" + secure
+    ttl = min(ACCESS_TTL, expires - now) if user_id else 0
+    access = jwt.encode({"iss":"weekbook", "aud":"weekbook-api", "sub":str(user_id),
+                         "sid":digest(token), "iat":now, "exp":now+ttl},
+                        key, algorithm="HS256") if user_id else ""
+    env["_cookies"] = [f"weekbook_session={token}; Max-Age={expires-now}{flags}",
+                       f"wb_access={access}; Max-Age={ttl}{flags}"]
     return csrf
+
+
+def register(db, data):
+    name = field(data, "full_name", 120, True)
+    login = field(data, "username", 80, True)
+    address = email(data)
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{2,79}", login):
+        raise ValueError("Use 3–80 username characters, starting with a letter or number.")
+    password = field(data, "password", 128, True)
+    if password != data["password"] or password != field(data, "confirm_password", 128, True) or password != data["confirm_password"]:
+        raise ValueError("Passwords must match and have no surrounding spaces.")
+    if len(password) < 12 or not any(c.isalpha() for c in password) or not any(c.isdigit() for c in password):
+        raise ValueError("Use at least 12 characters including letters and numbers.")
+    if db.execute("SELECT 1 FROM accounts WHERE user_id=?", (login,)).fetchone():
+        raise HTTPError(409, "Username already exists.")
+    if db.execute("SELECT 1 FROM accounts WHERE email=? COLLATE NOCASE", (address,)).fetchone():
+        raise HTTPError(409, "Email already registered.")
+    db.execute("INSERT INTO accounts(user_id,full_name,email,password_hash,is_admin) VALUES (?,?,?,?,0)",
+               (login, name, address, password_hash(password)))
+    return 201, {"message":"Registration successful. Please sign in."}
 
 
 def rate(env, category, limit):
@@ -269,9 +319,11 @@ def private_profile(db, row):
             "active",
         )
     }
-    result["journal_id"] = db.execute(
+    journal = db.execute(
         "SELECT id FROM journals WHERE account_id=?", (row["id"],)
-    ).fetchone()[0]
+    ).fetchone()
+    result["journal_id"] = journal[0] if journal else None
+    result["is_admin"] = bool(row["is_admin"])
     return result
 
 
@@ -307,10 +359,10 @@ def get_journal(db, jid, user, write=False):
     ).fetchone()
     if not journal or (journal["account_id"] is not None and not journal["active"]):
         raise HTTPError(404, "Weekbook not found.")
-    owner = bool(user and journal["account_id"] == user["id"])
+    owner = bool(user and user["is_admin"])
     if write and not owner:
         raise HTTPError(
-            403 if user else 401, "Only this intern can update their Weekbook."
+            403 if user else 401, "Administrator access required."
         )
     return journal, owner
 
@@ -360,12 +412,21 @@ def route(env):
     path, method = env["PATH_INFO"], env["REQUEST_METHOD"]
     if path == "/api/login" and method == "POST":
         rate(env, "login", 10)
+    if path == "/api/register" and method == "POST":
+        rate(env, "register", 10)
     if path == "/api/feedback" and method == "POST":
         rate(env, "feedback", 5)
     with closing(connect()) as db, db:
+        if method != "GET":
+            db.execute("BEGIN IMMEDIATE")
         sess, user = session(db, env)
+        if method != "GET" and path not in ("/api/login","/api/register","/api/logout","/api/refresh"):
+            if not user or not user["is_admin"]:
+                raise HTTPError(403 if user else 401, "Administrator access required.")
+        if path in ("/api/logout", "/api/refresh") and (not sess or not sess["user_id"]):
+            raise HTTPError(401, "Sign in again.")
         if method not in ("GET", "HEAD"):
-            if not sess or not hmac.compare_digest(
+            if not sess or not env.get("HTTP_X_CSRF_TOKEN", "").isascii() or not hmac.compare_digest(
                 env.get("HTTP_X_CSRF_TOKEN", ""), sess["csrf"]
             ):
                 raise HTTPError(
@@ -373,15 +434,24 @@ def route(env):
                 )
         if path == "/api/session" and method == "GET":
             return 200, {
+                "refreshable": bool(sess and sess["user_id"] and not user),
                 "csrf": sess["csrf"] if sess else new_session(db, env),
                 "user": private_profile(db, user) if user else None,
             }
+        if path == "/api/refresh" and method == "POST":
+            account = db.execute("SELECT * FROM accounts WHERE id=? AND active=1", (sess["user_id"],)).fetchone()
+            if not account or not db.execute("DELETE FROM intern_sessions WHERE token=? AND expires>?", (sess["token"],time.time())).rowcount:
+                raise HTTPError(401, "Sign in again.")
+            csrf = new_session(db, env, account["id"], sess["expires"], sess["csrf"])
+            return 200, {"csrf":csrf, "user":private_profile(db, account)}
+        if path == "/api/register" and method == "POST":
+            return register(db, body(env))
         if path == "/api/login" and method == "POST":
             data = body(env)
-            account = db.execute(
-                "SELECT * FROM accounts WHERE user_id=?",
-                (field(data, "user_id", 80, True),),
-            ).fetchone()
+            login = field(data, "user_id", 254, True)
+            matches = db.execute("SELECT * FROM accounts WHERE user_id=? OR email=? COLLATE NOCASE LIMIT 2",
+                                 (login, login)).fetchall()
+            account = matches[0] if len(matches) == 1 else None
             password = field(data, "password", 128, True)
             valid = password_ok(
                 password,
@@ -392,6 +462,8 @@ def route(env):
                     401, "User ID or password is incorrect, or the account is inactive."
                 )
             db.execute("DELETE FROM intern_sessions WHERE token=?", (sess["token"],))
+            if not account["password_hash"].startswith("$2"):
+                db.execute("UPDATE accounts SET password_hash=? WHERE id=?", (password_hash(password),account["id"]))
             csrf = new_session(db, env, account["id"])
             audit(db, account, "login", account["id"])
             return 200, {"csrf": csrf, "user": private_profile(db, account)}
@@ -403,11 +475,15 @@ def route(env):
         if path == "/api/health" and method == "GET":
             db.execute("SELECT week FROM journal_weeks LIMIT 1")
             return 200, {"status": "healthy"}
+        if path == "/api/settings" and method == "PUT":
+            data = body(env)
+            title = field(data, "title", 80, True)
+            intro = field(data, "introduction", 500, True)
+            db.execute("UPDATE settings SET title=?,introduction=? WHERE id=1", (title,intro))
+            audit(db, user, "update settings", 1)
+            return 200, {"title":title, "introduction":intro}
         if path == "/api/settings" and method == "GET":
-            return 200, {
-                "title": "Weekbook",
-                "introduction": "Your weekly record of what you studied and what you built.",
-            }
+            return 200, dict(db.execute("SELECT title,introduction FROM settings WHERE id=1").fetchone())
         if path == "/api/interns" and method == "GET":
             return 200, directory(db)
         if path == "/api/profile" and method == "GET":
@@ -430,6 +506,10 @@ def route(env):
             return 201, {
                 "message": "Thank you. Your feedback was sent privately to the Weekbook operator."
             }
+        if path.startswith("/api/admin/"):
+            if not user or not user["is_admin"]:
+                raise HTTPError(403 if user else 401, "Administrator access required.")
+            return admin_route(db, user, path, method, env)
         match = re.fullmatch(
             r"/api/interns/([1-9][0-9]*)/weeks(?:/(import|export|[1-9][0-9]{0,2}))?",
             path,
@@ -439,14 +519,14 @@ def route(env):
         jid = int(match[1])
         action = match[2]
         journal, owner = get_journal(
-            db, jid, user, write=method != "GET" or action == "export"
+            db, jid, user, write=method != "GET" or action == "export" or env.get("QUERY_STRING") == "manage=1"
         )
         if action is None and method == "GET":
             return 200, [
                 dict(r)
                 for r in db.execute(
                     "SELECT * FROM journal_weeks WHERE journal_id=? AND (published=1 OR ?) ORDER BY week DESC",
-                    (jid, owner),
+                    (jid, owner and env.get("QUERY_STRING") == "manage=1"),
                 )
             ]
         if action == "import" and method == "POST":
@@ -513,6 +593,187 @@ def route(env):
         raise HTTPError(404, "Unknown API route.")
 
 
+def admin_intern(row):
+    return {
+        key: row[key]
+        for key in (
+            "id",
+            "user_id",
+            "full_name",
+            "picture",
+            "designation",
+            "department",
+            "email",
+            "contact",
+            "active",
+            "journal_id",
+            "weeks",
+        )
+    }
+
+
+def admin_route(db, user, path, method, env):
+    if path == "/api/admin/legacy" and method == "GET":
+        row = db.execute(
+            "SELECT id FROM journals WHERE legacy=1 AND account_id IS NULL"
+        ).fetchone()
+        if not row:
+            return 200, None
+        settings = db.execute("SELECT public_name FROM settings WHERE id=1").fetchone()
+        return 200, {
+            "journal_id": row["id"],
+            "full_name": settings["public_name"],
+            "weeks": db.execute(
+                "SELECT count(*) FROM journal_weeks WHERE journal_id=?", (row["id"],)
+            ).fetchone()[0],
+        }
+    claim = re.fullmatch(r"/api/admin/interns/([1-9][0-9]*)/assign-legacy", path)
+    if claim and method == "POST":
+        target = db.execute(
+            "SELECT id,user_id FROM accounts WHERE id=? AND is_admin=0",
+            (int(claim[1]),),
+        ).fetchone()
+        if not target:
+            raise HTTPError(404, "Intern account not found.")
+        if body(env).get("confirm_user_id") != target["user_id"]:
+            raise ValueError("Confirm the exact intern user ID.")
+        assign_legacy(db, target["user_id"])
+        audit(db, user, "link preserved Weekbook", target["id"])
+        return 200, {
+            "message": "Existing records linked without replacing any progress."
+        }
+    if path == "/api/admin/interns" and method == "GET":
+        return 200, [
+            admin_intern(row)
+            for row in db.execute(
+                "SELECT a.*,j.id AS journal_id,(SELECT count(*) FROM journal_weeks w WHERE w.journal_id=j.id) AS weeks FROM accounts a JOIN journals j ON j.account_id=a.id WHERE a.is_admin=0 ORDER BY a.full_name"
+            )
+        ]
+    if path == "/api/admin/interns" and method == "POST":
+        data = body(env)
+        jid = create_intern(
+            db,
+            field(data, "user_id", 80, True),
+            field(data, "full_name", 120, True),
+            field(data, "password", 128, True),
+            field(data, "email", 254),
+            field(data, "designation", 120),
+            field(data, "department", 120),
+            field(data, "picture", 2000),
+            field(data, "contact", 40),
+        )
+        uid = db.execute(
+            "SELECT account_id FROM journals WHERE id=?", (jid,)
+        ).fetchone()[0]
+        audit(db, user, "create intern", uid)
+        return 201, {"id": uid, "journal_id": jid, "message": "Intern account created."}
+    match = re.fullmatch(r"/api/admin/interns/([1-9][0-9]*)", path)
+    if match and method in ("PUT", "DELETE"):
+        uid = int(match[1])
+        account = db.execute(
+            "SELECT * FROM accounts WHERE id=? AND is_admin=0 AND EXISTS (SELECT 1 FROM journals WHERE account_id=accounts.id)", (uid,)
+        ).fetchone()
+        if not account:
+            raise HTTPError(
+                404,
+                "Intern account not found. Administrator accounts cannot be changed here.",
+            )
+        data = body(env)
+        if method == "DELETE":
+            if data.get("confirm_user_id") != account["user_id"]:
+                raise ValueError(
+                    "Type the exact intern user ID to confirm permanent deletion."
+                )
+            journal = db.execute(
+                "SELECT id FROM journals WHERE account_id=?", (uid,)
+            ).fetchone()
+            if journal:
+                db.execute(
+                    "DELETE FROM journal_weeks WHERE journal_id=?", (journal["id"],)
+                )
+                db.execute("DELETE FROM journals WHERE id=?", (journal["id"],))
+            db.execute("DELETE FROM intern_sessions WHERE user_id=?", (uid,))
+            db.execute("DELETE FROM accounts WHERE id=?", (uid,))
+            audit(db, user, "delete intern and weeks", uid)
+            return 200, {"deleted": uid}
+        login_id = field(data, "user_id", 80, True)
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", login_id):
+            raise ValueError(
+                "User ID must be 1–80 letters, numbers, dots, underscores or hyphens."
+            )
+        values = {
+            key: field(data, key, limit, key == "full_name")
+            for key, limit in [
+                ("full_name", 120),
+                ("picture", 2000),
+                ("designation", 120),
+                ("department", 120),
+                ("email", 254),
+                ("contact", 40),
+            ]
+        }
+        if values["email"]:
+            values["email"] = email(values)
+            if db.execute("SELECT 1 FROM accounts WHERE email=? COLLATE NOCASE AND id<>?", (values["email"],uid)).fetchone():
+                raise HTTPError(409, "Email already registered.")
+        links(values["picture"])
+        active = data.get("active", True)
+        if type(active) not in (bool, int) or active not in (0, 1):
+            raise ValueError("Choose a valid account status.")
+        password = field(data, "password", 128)
+        if password and len(password) < 12:
+            raise ValueError("Use a password of at least 12 characters.")
+        saved_hash = password_hash(password) if password else account["password_hash"]
+        db.execute(
+            "UPDATE accounts SET user_id=?,full_name=?,picture=?,designation=?,department=?,email=?,contact=?,active=?,password_hash=? WHERE id=?",
+            (
+                login_id,
+                values["full_name"],
+                values["picture"],
+                values["designation"],
+                values["department"],
+                values["email"],
+                values["contact"],
+                active,
+                saved_hash,
+                uid,
+            ),
+        )
+        db.execute("DELETE FROM intern_sessions WHERE user_id=?", (uid,))
+        audit(
+            db,
+            user,
+            "update intern and reset password" if password else "update intern",
+            uid,
+        )
+        return 200, {
+            "updated": uid,
+            "message": "Intern updated. Previous sessions have been ended.",
+        }
+    raise HTTPError(404, "Unknown administration route.")
+
+
+def provision_admin(db, user_id, name, password):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", user_id):
+        raise ValueError("Invalid admin user ID.")
+    if not 12 <= len(password) <= 128:
+        raise ValueError("Admin password must be 12–128 characters.")
+    account = db.execute(
+        "SELECT id FROM accounts WHERE user_id=?", (user_id,)
+    ).fetchone()
+    if account:
+        raise ValueError("This user ID already exists. No account was changed.")
+    uid = db.execute(
+        "INSERT INTO accounts(user_id,full_name,password_hash,is_admin) VALUES (?,?,?,1)",
+        (user_id, field({"name": name}, "name", 120, True), password_hash(password)),
+    ).lastrowid
+    db.execute(
+        "INSERT INTO audit(actor,action,target,created) VALUES (NULL,'provision administrator',?,?)",
+        (str(uid), int(time.time())),
+    )
+    return uid
+
+
 def application(env, start_response):
     try:
         code, data = route(env)
@@ -524,7 +785,7 @@ def application(env, start_response):
         code, data = (
             409,
             {
-                "error": "Employee ID or email already exists, or the record conflicts with existing data."
+                "error": "User ID already exists, or the record conflicts with existing data."
             },
         )
     except sqlite3.Error:
@@ -550,8 +811,8 @@ def application(env, start_response):
         headers.append(
             ("Content-Disposition", 'attachment; filename="weekbook-export.xlsx"')
         )
-    if "_cookie" in env:
-        headers.append(("Set-Cookie", env["_cookie"]))
+    for value in env.get("_cookies", []) if code < 400 else []:
+        headers.append(("Set-Cookie", value))
     from http import HTTPStatus
 
     start_response(f"{code} {HTTPStatus(code).phrase}", headers)
@@ -578,6 +839,8 @@ def create_intern(
     name = field({"name": name}, "name", 120, True)
     if email_address:
         email_address = email({"email": email_address})
+        if db.execute("SELECT 1 FROM accounts WHERE email=? COLLATE NOCASE", (email_address,)).fetchone():
+            raise HTTPError(409, "Email already registered.")
     picture = links(field({"picture": picture}, "picture", 2000))
     designation = field({"designation": designation}, "designation", 120)
     department = field({"department": department}, "department", 120)
@@ -639,9 +902,12 @@ def operator_cli():
     import getpass
 
     parser = argparse.ArgumentParser(
-        description="Private Weekbook account setup. No public registration or administrator panel."
+        description="Private Weekbook administrator and intern setup. Public registration is read-only."
     )
     sub = parser.add_subparsers(dest="command", required=True)
+    admin = sub.add_parser("create-admin")
+    admin.add_argument("--user-id", required=True)
+    admin.add_argument("--name", default="Administrator")
     create = sub.add_parser("create-intern")
     create.add_argument("--user-id")
     create.add_argument("--name")
@@ -658,7 +924,15 @@ def operator_cli():
     args = parser.parse_args()
     initialize()
     with closing(connect()) as db, db:
-        if args.command == "create-intern":
+        if args.command == "create-admin":
+            password = os.environ.get("ADMIN_PASSWORD") or getpass.getpass(
+                "Administrator password: "
+            )
+            provision_admin(db, args.user_id, args.name, password)
+            print(
+                "Administrator created. No existing intern or progress records were changed."
+            )
+        elif args.command == "create-intern":
             user_id = args.user_id or input("Intern user ID: ")
             name = args.name or input("Intern full name: ")
             password = os.environ.get("INTERN_PASSWORD") or getpass.getpass(

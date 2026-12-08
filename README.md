@@ -1,4 +1,4 @@
-> **Current intern/mentor version:** See [UPGRADE.md](UPGRADE.md) for separate intern Weekbooks, anonymous mentor access, user-ID/password setup, migration, verification, and deployment/rollback instructions. There is no administrator panel or public signup. The historical walkthrough below describes the original single-person tracker; its unauthenticated write examples and old admin instructions no longer apply. CI remains validation-only.
+> **Current release** — See [AUTH.md](AUTH.md) for JWT authentication, deployment and access rules. The older walkthrough below predates admin-only editing.
 
 # Weekbook · A Docker learning journal
 
