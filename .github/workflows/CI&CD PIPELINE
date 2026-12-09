@@ -1,0 +1,35 @@
+
+name: Docker CI/CD
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: self-hosted
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Validate configuration
+        run: docker compose config --quiet
+
+      - name: Build images
+        run: docker compose build
+
+  cd:
+    needs: ci
+    runs-on: self-hosted
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Deploy application
+        run: docker compose up -d --wait
+
+      - name: Check containers
+        run: docker compose ps
