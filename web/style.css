@@ -562,6 +562,17 @@ progress {
 #toast.show {
   display: block;
 }
+.learning-watermark {
+  position: fixed;
+  right: 12px;
+  bottom: 12px;
+  z-index: 100;
+  color: #000;
+  font-size: 12px;
+  line-height: 1.2;
+  pointer-events: none;
+  user-select: none;
+}
 button,
 a {
   transition: filter 0.15s;
