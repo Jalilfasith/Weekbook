@@ -6,7 +6,7 @@ on:
 
 jobs:
   test:
-    runs-on: [self-hosted, ip-172-31-37-147]
+    runs-on: self-hosted
 
     steps:
       - name: Check server
