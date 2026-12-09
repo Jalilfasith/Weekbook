@@ -1,0 +1,22 @@
+
+name: Runner Test
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: [self-hosted, ip-172-31-37-147]
+
+    steps:
+      - name: Check server
+        run: hostname
+
+      - name: Check user
+        run: whoami
+
+      - name: Check Docker
+        run: docker --version
+
+      - name: Check containers
+        run: docker ps
