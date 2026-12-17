@@ -1,26 +1,49 @@
+
 pipeline {
     agent { label 'weekbook-ec2' }
 
     options {
         disableConcurrentBuilds()
+        skipDefaultCheckout()
+    }
+
+    environment {
+        COMPOSE_PROJECT_NAME = 'weekbook'
+        TMPDIR = '/home/ubuntu/jenkins-tmp'
     }
 
     stages {
-        stage('Build') {
+        stage('Checkout') {
             steps {
-                dir('/home/ubuntu/Weekbook') {
-                    sh 'git pull --ff-only origin main'
-                    sh 'docker compose build'
-                }
+                checkout scm
             }
         }
 
-        stage('Deploy') {
+        stage('CI - Testing') {
             steps {
-                dir('/home/ubuntu/Weekbook') {
-                    sh 'docker compose up -d --wait'
-                    sh 'docker compose ps'
-                }
+                sh 'python3 -m venv .venv'
+                sh '.venv/bin/pip install -r api/requirements.txt'
+                sh '.venv/bin/python -m unittest discover -s api -v'
+            }
+        }
+
+        stage('CI - Build') {
+            steps {
+                sh 'docker compose --env-file /home/ubuntu/Weekbook/.env config --quiet'
+                sh 'docker compose --env-file /home/ubuntu/Weekbook/.env build'
+            }
+        }
+
+        stage('CD - Deploy') {
+            steps {
+                sh 'docker compose --env-file /home/ubuntu/Weekbook/.env up -d --no-build --wait --wait-timeout 120'
+            }
+        }
+
+        stage('CD - Verify') {
+            steps {
+                sh 'docker compose --env-file /home/ubuntu/Weekbook/.env ps'
+                sh 'curl -fsS http://127.0.0.1:8181/ -o /dev/null'
             }
         }
     }
